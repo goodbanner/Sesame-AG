@@ -29,11 +29,13 @@ import io.github.aoguai.sesameag.task.TaskExecutionReport
 import kotlin.coroutines.EmptyCoroutineContext
 import io.github.aoguai.sesameag.task.common.DeferredReason
 import io.github.aoguai.sesameag.task.common.GameCenterPlayRpcCall
+import io.github.aoguai.sesameag.task.common.LeyuanGameTask
 import io.github.aoguai.sesameag.task.common.NonDurationGameTask
 import io.github.aoguai.sesameag.task.common.TaskFlowAction
 import io.github.aoguai.sesameag.task.common.TaskFlowActionResult
 import io.github.aoguai.sesameag.task.common.TaskFlowAdapter
 import io.github.aoguai.sesameag.task.common.TaskFlowEngine
+import io.github.aoguai.sesameag.task.common.TaskFlowExecutionState
 import io.github.aoguai.sesameag.task.common.TaskFlowItem
 import io.github.aoguai.sesameag.task.common.TaskFlowPhase
 import io.github.aoguai.sesameag.task.common.TaskRpcFailureType
@@ -46,12 +48,12 @@ import io.github.aoguai.sesameag.task.goldenBean.GoldenBeanTreasureSupport
 import io.github.aoguai.sesameag.util.CoroutineUtils
 import io.github.aoguai.sesameag.util.FriendGuard
 import io.github.aoguai.sesameag.util.Log
+import io.github.aoguai.sesameag.util.TaskBlacklist
 import io.github.aoguai.sesameag.util.RandomUtil
 import io.github.aoguai.sesameag.util.ResChecker
 import io.github.aoguai.sesameag.util.RpcOfflineRisk
 import io.github.aoguai.sesameag.util.maps.UserMap
 import io.github.aoguai.sesameag.util.SerialTaskQueue
-import io.github.aoguai.sesameag.util.TaskBlacklist
 
 import org.json.JSONArray
 import org.json.JSONObject
@@ -196,9 +198,7 @@ class AntOrchard : ModelTask() {
     internal fun resumeTasksAfterGoldenBeanProgress() {
         if (!isEnable()) return
         if (receiveOrchardTaskAward.value == true) {
-            if (!Status.hasFlagToday(StatusFlags.FLAG_ANTORCHARD_TASKS_DONE)) {
-                scheduleOrchardContinuation("daily", System.currentTimeMillis())
-            }
+            scheduleOrchardContinuation("golden_bean", System.currentTimeMillis())
             scheduleOrchardContinuation("star", System.currentTimeMillis())
         }
         if (orchardChouChouLe.value == true) {
@@ -265,12 +265,12 @@ class AntOrchard : ModelTask() {
             }
             if (action == "chouchoule") {
                 if (orchardChouChouLe.value != true) return@executePersistentChild TaskExecutionOutcome.SKIPPED
-                return@executePersistentChild runOrchardChouChouLe(payload.getString("owner_user_id"))
+                return@executePersistentChild runOrchardChouChouLe(payload.getString("owner_user_id"), rewardsOnly = true)
             }
             if (receiveOrchardTaskAward.value != true) return@executePersistentChild TaskExecutionOutcome.SKIPPED
             val adapter = when (action) {
-                "daily" -> OrchardDailyTaskFlowAdapter()
-                "star" -> OrchardDailyTaskFlowAdapter(starTasks = true)
+                "daily", "golden_bean", "water_awards", "star" ->
+                    OrchardDailyTaskFlowAdapter(starTasks = action == "star", continuation = action)
                 "home_games" -> OrchardHomeGameTaskFlowAdapter(this)
                 else -> {
                     Log.error(TAG, "农场续接动作无效 action=$action")
@@ -378,8 +378,9 @@ class AntOrchard : ModelTask() {
                 userId = UserMap.currentUid
             }
 
-            runOrchardRewardWorkflow(indexJson, userId!!)
-            runOrchardCultivationWorkflow()
+            val dailyState = TaskFlowExecutionState()
+            runOrchardRewardWorkflow(indexJson, userId!!, dailyState)
+            runOrchardCultivationWorkflow(dailyState)
         } catch (t: Throwable) {
             if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "start.run err:", t)
@@ -388,26 +389,31 @@ class AntOrchard : ModelTask() {
         }
     }
 
-    internal fun orchardSpreadManure() {
+    internal fun orchardSpreadManure(
+        dailyState: TaskFlowExecutionState,
+        useExistingManureOnly: Boolean = false,
+    ) {
         try {
             val modeSet = plantModeField.value
             val targetLimitMain = orchardSpreadManureCountMain.value ?: 0
             val targetLimitYeb = orchardSpreadManureCountYeb.value ?: 0
+            val yebEnabled = targetLimitYeb != 0 && (modeSet == PlantModeType.YEB || modeSet == PlantModeType.HYBRID)
+            val mainEnabled = targetLimitMain != 0 && (modeSet == PlantModeType.MAIN || modeSet == PlantModeType.HYBRID)
             while (!ApplicationHookConstants.isOffline() && !Thread.currentThread().isInterrupted) {
+                val waterYeb = yebEnabled && StatusFlags.FLAG_ANTORCHARD_SPREAD_MANURE_COUNT_YEB !in dailyState.executedActionKeys
+                val waterMain = mainEnabled && StatusFlags.FLAG_ANTORCHARD_SPREAD_MANURE_COUNT !in dailyState.executedActionKeys
+                if (!waterYeb && !waterMain) return
+
+                TaskExecutionReport.current()?.ensureSessionActive()
                 val goldenBeanReserve = goldenBeanManureReserveAmount()
                 var progressed = false
-
-                if (modeSet == PlantModeType.YEB || modeSet == PlantModeType.HYBRID) {
-                    if (targetLimitYeb != 0) {
-                        progressed = waterTree("yeb", targetLimitYeb, goldenBeanReserve) || progressed
-                    }
+                if (waterYeb) {
+                    progressed = waterTree("yeb", targetLimitYeb, goldenBeanReserve, dailyState, useExistingManureOnly)
                 }
-                if (modeSet == PlantModeType.MAIN || modeSet == PlantModeType.HYBRID) {
-                    if (targetLimitMain != 0) {
-                        progressed = waterTree("main", targetLimitMain, goldenBeanReserve) || progressed
-                    }
+                if (waterMain) {
+                    progressed = waterTree("main", targetLimitMain, goldenBeanReserve, dailyState, useExistingManureOnly) || progressed
                 }
-                if (!progressed || receiveOrchardTaskAward.value != true ||
+                if (useExistingManureOnly || !progressed || receiveOrchardTaskAward.value != true ||
                     Status.hasFlagToday(StatusFlags.FLAG_ANTORCHARD_TASKS_DONE) ||
                     ApplicationHookConstants.isOffline() || Thread.currentThread().isInterrupted
                 ) break
@@ -417,7 +423,12 @@ class AntOrchard : ModelTask() {
                     syncIndexTypes = "QUERY_MAIN_ACCOUNT_INFO",
                     source = ENTRY_SOURCE,
                 ))
-                doOrchardDailyTask(userId.orEmpty())
+                val rewards = TaskFlowEngine(
+                    OrchardDailyTaskFlowAdapter(continuation = "water_awards"),
+                    roundSleepMs = executeIntervalInt.toLong(),
+                    executionState = dailyState,
+                ).run()
+                if (rewards.interrupted || !rewards.progressed) break
                 if (ApplicationHookConstants.isOffline() || Thread.currentThread().isInterrupted) return
                 val after = JSONObject(AntOrchardRpcCall.orchardSyncIndex(
                     wua = SecurityBodyHelper.getSecurityBodyData(4).toString(),
@@ -436,6 +447,7 @@ class AntOrchard : ModelTask() {
                 Log.orchard("农场补领奖肥料已增加: $balanceBefore → $balanceAfter，继续施肥")
             }
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "orchardSpreadManure err:", t)
         }
     }
@@ -466,6 +478,7 @@ class AntOrchard : ModelTask() {
             try {
                 GoldenBeanTreasureSupport.parseResponse(GoldenBeanRpcCall.index())
             } catch (error: Exception) {
+                if (error is kotlinx.coroutines.CancellationException || error is InterruptedException) throw error
                 Log.printStackTrace("GoldenBeanTreasure", "农场读取金豆预留额度异常:", error)
                 return 0
             }
@@ -496,7 +509,7 @@ class AntOrchard : ModelTask() {
         if (progressed && receiveOrchardTaskAward.value == true &&
             !Status.hasFlagToday(StatusFlags.FLAG_ANTORCHARD_TASKS_DONE)
         ) {
-            scheduleOrchardContinuation("daily", System.currentTimeMillis())
+            scheduleOrchardContinuation("water_awards", System.currentTimeMillis())
         }
         return progressed
     }
@@ -505,9 +518,13 @@ class AntOrchard : ModelTask() {
         targetScene: String,
         targetLimit: Int,
         goldenBeanReserve: Int,
+        dailyState: TaskFlowExecutionState? = null,
+        useExistingManureOnly: Boolean = false,
         source: String = ACTION_SOURCE,
         maxActions: Int = Int.MAX_VALUE,
     ): Boolean {
+        TaskExecutionReport.current()?.ensureSessionActive()
+        if (ApplicationHookConstants.isOffline() || Thread.currentThread().isInterrupted) return false
         var wateredThisCall = 0
         val isMain = targetScene == "main"
         val waterToLimit = targetLimit == -1
@@ -530,10 +547,13 @@ class AntOrchard : ModelTask() {
         try {
             AntOrchardRpcCall.switchPlantScene(targetScene, getSceneSource(targetScene))
             currentPlantScene = targetScene
-        } catch (ignore: Throwable) {
+        } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
         }
 
         do {
+            TaskExecutionReport.current()?.ensureSessionActive()
+            if (ApplicationHookConstants.isOffline() || Thread.currentThread().isInterrupted) return wateredThisCall > 0
             try {
                 // 检查肥料余额
                 val orchardIndexData =
@@ -564,6 +584,7 @@ class AntOrchard : ModelTask() {
                     }
                 }
                 if (!waterToLimit && totalWatered >= targetLimit) {
+                    dailyState?.executedActionKeys?.add(statusKey)
                     Log.orchard("$sceneName: 服务端已完成施肥目标 $totalWatered/$targetLimit")
                     return wateredThisCall > 0
                 }
@@ -600,7 +621,7 @@ class AntOrchard : ModelTask() {
                     )
                 }
                 if (happyPoint < singleWateringCost) {
-                    if (!fertilizerReplenishTried) {
+                    if (!useExistingManureOnly && !fertilizerReplenishTried) {
                         fertilizerReplenishTried = true
                         val replenishResult = ExchangeReplenisher.replenish(
                             need = ExchangeEffectNeed.ORCHARD_FERTILIZER,
@@ -648,7 +669,8 @@ class AntOrchard : ModelTask() {
 
                 val wua = SecurityBodyHelper.getSecurityBodyData(4).toString()
 
-                // 执行施肥请求
+                // 已提交但未确认成功时，同轮不再通过营地、挑战或补施重复提交。
+                dailyState?.executedActionKeys?.add(statusKey)
                 val spreadResponse =
                     AntOrchardRpcCall.orchardSpreadManure(
                         wua,
@@ -719,6 +741,10 @@ class AntOrchard : ModelTask() {
                     totalWatered += actualWaterTimes
                     Status.setIntFlagToday(statusKey, totalWatered)
                     Log.orchard("施肥💩[$sceneName] 成功|累计:$totalWatered")
+                }
+
+                if (waterToLimit || totalWatered < targetLimit) {
+                    dailyState?.executedActionKeys?.remove(statusKey)
                 }
 
                 // 检查施肥后礼盒
@@ -890,12 +916,14 @@ class AntOrchard : ModelTask() {
         }
     }
 
-    internal fun doOrchardDailyTask(userId: String) {
+    internal fun doOrchardDailyTask(userId: String, dailyState: TaskFlowExecutionState) {
         try {
             if (userId.isNotBlank()) {
                 this.userId = userId
             }
-            val daily = TaskFlowEngine(OrchardDailyTaskFlowAdapter(), roundSleepMs = executeIntervalInt.toLong()).run()
+            val daily = TaskFlowEngine(
+                OrchardDailyTaskFlowAdapter(), roundSleepMs = executeIntervalInt.toLong(), executionState = dailyState,
+            ).run()
             if (!daily.interrupted) {
                 PersistentScheduleRegistry.removeByDedupeKey(ApplicationHook.appContext, "orchard_${this.userId}::daily")
                 daily.deferredUntil?.let { scheduleOrchardContinuation("daily", it) }
@@ -928,7 +956,8 @@ class AntOrchard : ModelTask() {
     private inner class OrchardGameCenterTaskFlowAdapter : TaskFlowAdapter {
         private val dailyTasks = OrchardDailyTaskFlowAdapter()
         override val moduleName: String = ORCHARD_TASK_BLACKLIST_MODULE
-        override val flowName: String = "农场乐园独立游戏任务"
+        override val flowName: String = "农场乐园"
+        private var eggActionPending = false
         override val continueCurrentRoundOnRetryableFailure: Boolean = true
 
         override fun query(): JSONObject = JSONObject(AntOrchardRpcCall.queryGameCenter())
@@ -937,9 +966,28 @@ class AntOrchard : ModelTask() {
             isOrchardRpcSuccessResponse(response) && response.optJSONArray("gameInfoVOS") != null
 
         override fun extractItems(response: JSONObject): List<TaskFlowItem> = buildList {
+            val eggs = response.optJSONObject("goldenEggInfoVO")
+            val available = eggs?.optInt("unsmashedGoldenEggs", -1) ?: -1
+            val used = eggs?.optInt("smashedGoldenEggs", -1) ?: -1
+            val eggLimit = eggs?.optInt("goldenEggLimit", -1) ?: -1
+            if (available > 0 && used >= 0) {
+                add(TaskFlowItem(
+                    id = "smashedGoldenEgg", title = "农场砸金蛋", status = "TODO", type = "smashedGoldenEgg",
+                    sceneCode = "ORCHARD", raw = eggs, current = used, progress = available.toString(),
+                ))
+            }
             val games = response.optJSONArray("gameInfoVOS") ?: return@buildList
             for (gameIndex in 0 until games.length()) {
                 val game = games.optJSONObject(gameIndex) ?: continue
+                val eggGameId = game.optString("gameId")
+                // 取蛋按游戏去重，不依赖单款奖励是否已领或是否存在任务列表。
+                if (available == 0 && used >= 0 && used < eggLimit && eggGameId.isNotBlank()) {
+                    add(TaskFlowItem(
+                        id = "goldenEgg:$eggGameId", title = game.optString("title").ifBlank { eggGameId },
+                        status = "TODO", type = "goldenEgg", sceneCode = "ORCHARD", raw = game,
+                    ))
+                }
+                if (receiveOrchardTaskAward.value != true) continue
                 val tasks = game.optJSONArray("taskInfoList") ?: continue
                 for (taskIndex in 0 until tasks.length()) {
                     val task = tasks.optJSONObject(taskIndex) ?: continue
@@ -963,13 +1011,41 @@ class AntOrchard : ModelTask() {
             }
         }
 
+        override fun shouldSkip(item: TaskFlowItem): Boolean =
+            item.type == "goldenEgg" && eggActionPending
+
+        override fun isPendingActionResolved(
+            item: TaskFlowItem,
+            action: TaskFlowAction,
+            response: JSONObject,
+            items: List<TaskFlowItem>,
+            submitted: JSONObject?,
+        ): Boolean? {
+            if (item.type != "goldenEgg" && item.type != "smashedGoldenEgg") return null
+            eggActionPending = false
+            val eggs = response.optJSONObject("goldenEggInfoVO") ?: return false
+            val available = eggs.optInt("unsmashedGoldenEggs", -1)
+            if (item.type == "goldenEgg") return available > 0
+            val before = item.raw?.optInt("unsmashedGoldenEggs", -1) ?: return false
+            val used = item.current ?: return false
+            return available in 0 until before && eggs.optInt("smashedGoldenEggs", -1) - used >= minOf(before, 10)
+        }
+
         override fun mapPhase(item: TaskFlowItem): TaskFlowPhase {
+            if (item.type == "smashedGoldenEgg") return TaskFlowPhase.READY_TO_COMPLETE
+            if (item.type == "goldenEgg") return when (GameCenterPlayRpcCall.resolveTaskAction(item.raw).action) {
+                GameCenterPlayRpcCall.TaskAction.LEGACY_EXTERNAL_REPORT,
+                GameCenterPlayRpcCall.TaskAction.DURATION_ONLY,
+                GameCenterPlayRpcCall.TaskAction.CLICK_THEN_DURATION,
+                GameCenterPlayRpcCall.TaskAction.EXTERNAL_BROWSE -> TaskFlowPhase.READY_TO_COMPLETE
+                else -> TaskFlowPhase.BUSINESS_ACTION
+            }
             val status = item.status.uppercase()
             if (status in setOf("FINISHED", "COMPLETE", "WAIT_RECEIVE", "TO_RECEIVE")) return TaskFlowPhase.REWARD_READY
             if (item.limit != null && item.limit > 0 && (item.current ?: 0) >= item.limit) return TaskFlowPhase.TERMINAL
             val repeatable = item.limit != null && item.limit > 0 && (item.current ?: 0) < item.limit
             return when {
-                status in setOf("TODO", "WAIT_COMPLETE") || status == "RECEIVED" && repeatable -> when (GameCenterPlayRpcCall.resolveTaskAction(item.raw).action) {
+                status in setOf("TODO", "WAIT_COMPLETE") || status == "RECEIVED" && repeatable -> when (GameCenterPlayRpcCall.resolveTaskAction(item.raw, leyuan = true).action) {
                     GameCenterPlayRpcCall.TaskAction.LEGACY_EXTERNAL_REPORT,
                     GameCenterPlayRpcCall.TaskAction.DURATION_ONLY,
                     -> TaskFlowPhase.READY_TO_COMPLETE
@@ -982,13 +1058,40 @@ class AntOrchard : ModelTask() {
         }
 
         override fun complete(item: TaskFlowItem): TaskFlowActionResult {
-            val decision = GameCenterPlayRpcCall.resolveTaskAction(item.raw)
+            if (item.type == "smashedGoldenEgg") {
+                return smashedGoldenEgg(item, minOf(item.progress.toInt(), 10))
+            }
+            if (item.type == "goldenEgg") {
+                val result = kotlinx.coroutines.runBlocking(
+                    TaskExecutionReport.current()?.let { it.context + (it.executionJob ?: EmptyCoroutineContext) }
+                        ?: EmptyCoroutineContext,
+                ) {
+                    GameCenterPlayRpcCall.advanceTask(
+                        "orchard_game_center:${item.sceneCode}:${item.id}", GameCenterPlayRpcCall.resolveTaskAction(item.raw),
+                        item.raw, channel = "nongchangleyuan", detail = orchardActionDetail(item, "gameCenterReport"),
+                        logger = Log::orchard, confirmProgress = {
+                            val response = query()
+                            if (!isQuerySuccess(response)) null
+                            else response.optJSONObject("goldenEggInfoVO")?.optInt("unsmashedGoldenEggs", -1)
+                                ?.takeIf { it >= 0 }?.let { it > 0 }
+                        },
+                    )
+                }
+                if (result.failureType == null && result.submissionStarted != false &&
+                    (result.success || result.deferredReason == DeferredReason.STATE_CONFIRMATION)
+                ) {
+                    eggActionPending = true
+                    return result.copy(progressChanged = false)
+                }
+                return result
+            }
+            val decision = GameCenterPlayRpcCall.resolveTaskAction(item.raw, leyuan = true)
             return when (decision.action) {
                 GameCenterPlayRpcCall.TaskAction.LEGACY_EXTERNAL_REPORT -> kotlinx.coroutines.runBlocking(
                     TaskExecutionReport.current()?.let { it.context + (it.executionJob ?: EmptyCoroutineContext) }
                         ?: EmptyCoroutineContext,
                 ) {
-                    NonDurationGameTask.advance(requireNotNull(decision.mappedTask), item.raw,
+                    LeyuanGameTask.advance(requireNotNull(decision.mappedTask), item.raw,
                         channel = "nongchangleyuan", detail = orchardActionDetail(item, "gameCenterReport"),
                         logger = Log::orchard, confirmProgress = {
                             val response = query()
@@ -1027,7 +1130,11 @@ class AntOrchard : ModelTask() {
         override fun logError(message: String) = Log.error(TAG, message)
     }
 
-    private inner class OrchardDailyTaskFlowAdapter(private val starTasks: Boolean = false) : TaskFlowAdapter {
+    private inner class OrchardDailyTaskFlowAdapter(
+        private val starTasks: Boolean = false,
+        private val continuation: String? = null,
+    ) : TaskFlowAdapter {
+        private val activeStages = mutableSetOf<Pair<String, String>>()
         private val loggedSkipKeys = mutableSetOf<String>()
         private var latestListTaskResponse = JSONObject()
         private var listModeLogged = false
@@ -1039,7 +1146,7 @@ class AntOrchard : ModelTask() {
         override val continueCurrentRoundOnRetryableFailure: Boolean = true
 
         override fun isFlowHandledToday(): Boolean =
-            !starTasks && Status.hasFlagToday(StatusFlags.FLAG_ANTORCHARD_TASKS_DONE)
+            continuation == null && !starTasks && Status.hasFlagToday(StatusFlags.FLAG_ANTORCHARD_TASKS_DONE)
 
         override fun query(): JSONObject {
             val response = if (starTasks) AntOrchardRpcCall.listStarTasks() else AntOrchardRpcCall.orchardListTask()
@@ -1049,7 +1156,7 @@ class AntOrchard : ModelTask() {
                     .put("resultDesc", "orchardListTask返回空")
             }
             val result = JSONObject(response)
-            if (!starTasks && isOrchardRpcSuccessResponse(result)) {
+            if (!starTasks && (continuation == null || continuation == "daily") && isOrchardRpcSuccessResponse(result)) {
                 val tasks = result.optJSONArray("taskList")
                 val staged = (0 until (tasks?.length() ?: 0)).mapNotNull { tasks?.optJSONObject(it) }
                     .filter { it.optString("actionType") == "MULTI_STAGE" && it.optString("taskPlantType") == "ANTIEP" }
@@ -1078,14 +1185,14 @@ class AntOrchard : ModelTask() {
 
         override fun isQuerySuccess(response: JSONObject): Boolean =
             isOrchardRpcSuccessResponse(response) &&
-                (starTasks || response.optJSONArray("taskList") != null)
+                response.optJSONArray(if (starTasks) "taskInfos" else "taskList") != null
 
         override fun isQueryComplete(response: JSONObject): Boolean =
-            isQuerySuccess(response) && (starTasks || !response.has("signTaskInfo") || signHandled)
+            isQuerySuccess(response) && (continuation != null || starTasks || !response.has("signTaskInfo") || signHandled)
 
         override fun extractItems(response: JSONObject): List<TaskFlowItem> {
             latestListTaskResponse = response
-            if (!starTasks) handleListMetadata(response)
+            if (continuation == null && !starTasks) handleListMetadata(response)
             val taskList = response.optJSONArray(if (starTasks) "taskInfos" else "taskList") ?: return emptyList()
             val items = mutableListOf<TaskFlowItem>()
             for (i in 0 until taskList.length()) {
@@ -1097,6 +1204,20 @@ class AntOrchard : ModelTask() {
                 }
                 val title = resolveOrchardTaskTitle(task)
                 val taskId = task.optString("taskId").trim()
+                if (continuation == "daily") {
+                    if (task.optJSONObject("taskBaseInfo")?.optString("taskProdPlayType") !=
+                        "MINI_GAME_MULTI_STAGE_VISIT_FLOAT_BALL"
+                    ) continue
+                    val scene = task.optString("sceneCode")
+                    // 只续接已有计时的实例；尚未到期的实例仍由原计时返回下一次唤醒时间。
+                    if ((scene to taskId) !in activeStages) {
+                        val stage = task.optInt("rightsTimes", -1)
+                        val timer = io.github.aoguai.sesameag.util.UserDataStoreManager.getInstance(userId.orEmpty())
+                            ?.get("orchard_stage:$scene:$taskId:$stage", Long::class.javaObjectType) ?: continue
+                        if (!io.github.aoguai.sesameag.util.TimeUtil.isSameDay(timer, System.currentTimeMillis())) continue
+                        activeStages.add(scene to taskId)
+                    }
+                }
                 val groupId = task.optString("groupId").trim()
                 val rightsTimesLimit = task.optInt("rightsTimesLimit", 0)
                 val rightsTimes = task.optInt("rightsTimes", 0)
@@ -1115,6 +1236,13 @@ class AntOrchard : ModelTask() {
                         else -> null
                     }
 
+                if (task.optString("taskStatus") == "RECEIVED" && task.optString("actionType") == "VISIT" &&
+                    task.optJSONObject("taobaoTaskParams") != null && taskId.isNotBlank() &&
+                    rightsTimesLimit > 0 && rightsTimes >= rightsTimesLimit &&
+                    loggedSkipKeys.add("received:$groupId:$taskId:$rightsTimes")
+                ) {
+                    Log.orchard("农场任务[$title]已领取 $rightsTimes/$rightsTimesLimit")
+                }
                 items.add(
                     TaskFlowItem(
                         id = taskId,
@@ -1144,27 +1272,44 @@ class AntOrchard : ModelTask() {
             return items
         }
 
+        override fun hasProgress(previous: TaskFlowItem, current: TaskFlowItem): Boolean {
+            val before = previous.raw ?: return false
+            val after = current.raw ?: return false
+            val counters = if (mapPhase(previous) == TaskFlowPhase.REWARD_READY) {
+                listOf("alreadyReceiveAwardCount", "receiveTimes")
+            } else listOf("rightsTimes", "taskProgress", "alreadyReceiveAwardCount")
+            return counters.any { key ->
+                val value = before.optInt(key, -1)
+                value >= 0 && after.optInt(key, -1) > value
+            }
+        }
+
         override fun mapPhase(item: TaskFlowItem): TaskFlowPhase =
-            if (item.raw?.optJSONObject("taskBaseInfo")?.optString("taskProdPlayType") == "MINI_GAME_MULTI_STAGE_VISIT_FLOAT_BALL") {
+            if (item.status.uppercase() in setOf("FINISHED", "COMPLETE", "WAIT_RECEIVE", "TO_RECEIVE", "UNLOCKED")) {
+                TaskFlowPhase.REWARD_READY
+            } else if (item.raw?.optJSONObject("taskBaseInfo")?.optString("taskProdPlayType") == "MINI_GAME_MULTI_STAGE_VISIT_FLOAT_BALL") {
                 if (item.current != null && item.limit != null && item.current >= item.limit) TaskFlowPhase.TERMINAL
                 else TaskFlowPhase.READY_TO_COMPLETE
             } else when (item.status.uppercase()) {
-                "FINISHED",
-                "COMPLETE",
-                "WAIT_RECEIVE",
-                "TO_RECEIVE",
-                "UNLOCKED",
-                -> {
-                    TaskFlowPhase.REWARD_READY
-                }
 
+                "ACCEPTED", "AWARDING" -> TaskFlowPhase.BUSINESS_ACTION
                 "TODO",
                 "WAIT_COMPLETE",
                 -> {
                     when {
+                        item.actionType == "VISIT" && item.raw?.optJSONObject("taobaoTaskParams") != null ->
+                            TaskFlowPhase.BUSINESS_ACTION
                         item.actionType == "ANTFOREST_DEFOLIATION" ||
                             item.id == "goldenbean_receive3000bean" || item.id == "ORCHARD_NCLY_ZADAN2_500" ->
                             TaskFlowPhase.BUSINESS_ACTION
+
+                        // 这组访问任务依赖各自的业务入口，不接受普通 finishTask。TRIGGER 仍按原规则执行。
+                        item.sceneCode == "ANTFARM_ORCHARD_TASK_V2" &&
+                            item.raw?.optString("taskPlantType") == "ANTIEP" &&
+                            (item.actionType == "COMMON_USED_VISIT" && item.id == "ORCHARD_NORMAL_JINDOU_CHANGYONG" ||
+                                item.actionType == "VISIT" && item.id in setOf(
+                                    "ORCHARD_NORMAL_TAOJINBI_VISIT", "GKQDRW_1201", "ORCHARD_NORMAL_TAB2",
+                                )) -> TaskFlowPhase.BUSINESS_ACTION
 
                         item.raw?.let(::isSupportedTaobaoVisitTask) == true -> TaskFlowPhase.READY_TO_COMPLETE
 
@@ -1195,6 +1340,13 @@ class AntOrchard : ModelTask() {
 
         override fun shouldSkip(item: TaskFlowItem): Boolean {
             val phase = mapPhase(item)
+            if (phase != TaskFlowPhase.REWARD_READY) {
+                when (continuation) {
+                    "star" -> return true
+                    "water_awards" -> if (item.actionType != "ANTFARM_COLLECT_MANURE") return true
+                    "golden_bean" -> if (item.id != TASK_JINDOU_TREASURE) return true
+                }
+            }
             if (shouldSkipOrchardManurePot(item)) {
                 return true
             }
@@ -1212,24 +1364,23 @@ class AntOrchard : ModelTask() {
             return false
         }
 
-        override fun isBlacklisted(item: TaskFlowItem): Boolean {
-            val blacklisted = super<TaskFlowAdapter>.isBlacklisted(item)
+        override fun isBlacklisted(item: TaskFlowItem, autoBlacklist: Set<String>?): Boolean {
+            val blacklisted = super<TaskFlowAdapter>.isBlacklisted(item, autoBlacklist)
             if (blacklisted) {
                 logTaskSkipOnce(item, "已在黑名单中，跳过处理")
             }
             return blacklisted
         }
 
-        override fun isUnresolvedWhenSkipped(item: TaskFlowItem): Boolean =
-            !isBlacklisted(item) && mapPhase(item) != TaskFlowPhase.TERMINAL
+        override fun isUnresolvedWhenSkipped(item: TaskFlowItem, autoBlacklist: Set<String>): Boolean =
+            !isBlacklisted(item, autoBlacklist) && mapPhase(item) != TaskFlowPhase.TERMINAL
 
         override fun receive(item: TaskFlowItem): TaskFlowActionResult {
             val task = item.raw ?: return missingOrchardRawResult(item, "triggerTbTask")
             if (starTasks && task.optBoolean("directReceiveAward", false)) {
                 return TaskFlowActionResult.defer(
-                    deferredReason = io.github.aoguai.sesameag.task.common.DeferredReason.STATE_CONFIRMATION,
-                    message = "努力流星自动发奖待确认", refreshAfterAction = true,
-                )
+                    DeferredReason.PREREQUISITE_PENDING, "努力流星由业务自动发奖",
+                ).copy(submissionStarted = false)
             }
             val taskId = task.optString("taskId")
             val taskPlantType = task.optString("taskPlantType")
@@ -1245,9 +1396,17 @@ class AntOrchard : ModelTask() {
             val source = resolveTaskActionSource(task) ?: ACTION_SOURCE
             val response = JSONObject(AntOrchardRpcCall.triggerTbTask(taskId, taskPlantType, source))
             if (isOrchardRpcSuccessResponse(response)) {
-                val awardCount = response.optInt("incAwardCount", task.optInt("awardCount", task.optInt("confAwardCount", 0)))
-                val awardSuffix = if (awardCount > 0) "#${awardCount}g肥料" else ""
-                Log.orchard("领取奖励🎖️[${item.title}]$awardSuffix")
+                val awardCount = response.optInt("incAwardCount", 0)
+                if (response.opt("provideRightsSuccess") == false) {
+                    return buildOrchardTaskFailureResult(
+                        response, item.id, item.title, "receive", "AntOrchardRpcCall.triggerTbTask", item,
+                    ).copy(submissionStarted = true)
+                }
+                if (awardCount <= 0) {
+                    return TaskFlowActionResult.success(refreshAfterAction = true, progressChanged = false)
+                        .copy(rpc = "AntOrchardRpcCall.triggerTbTask", raw = response.toString())
+                }
+                Log.orchard("领取奖励🎖️[${item.title}]#${awardCount}g肥料")
                 return TaskFlowActionResult.success()
             }
             return buildOrchardTaskFailureResult(
@@ -1313,6 +1472,9 @@ class AntOrchard : ModelTask() {
                 return TaskFlowActionResult.success()
             }
             val gameAction = GameCenterPlayRpcCall.resolveTaskAction(task)
+            if (gameAction.action == GameCenterPlayRpcCall.TaskAction.EXTERNAL_BROWSE) {
+                return GameCenterPlayRpcCall.advanceExternalBrowseTask("orchardBrowse:${item.sceneCode}:${item.id}:${item.progress}", task)
+            }
             if (gameAction.action == GameCenterPlayRpcCall.TaskAction.LEGACY_EXTERNAL_REPORT) {
                 return kotlinx.coroutines.runBlocking(
                     TaskExecutionReport.current()?.let { it.context + (it.executionJob ?: EmptyCoroutineContext) }
@@ -1328,7 +1490,7 @@ class AntOrchard : ModelTask() {
                     "orchard_game:${item.sceneCode}:${item.id}:${item.progress}", contract,
                 )
                 if (!result.success || result.deferredReason != null) return result
-                Log.orchard("农场乐园任务[${item.title}]时长已上报")
+                if (result.submissionStarted == true) Log.orchard("农场乐园任务[${item.title}]时长请求已受理")
                 if (starTasks) return completeStarTask(item)
                 return executeOrchardFinishTask(
                     action = "GAME_PLAY",
@@ -1339,6 +1501,11 @@ class AntOrchard : ModelTask() {
                     task = task,
                 )
             }
+            if (item.actionType != "TRIGGER" && GameCenterPlayRpcCall.describeTask(task).isGameTask &&
+                gameAction.action in setOf(
+                    GameCenterPlayRpcCall.TaskAction.DEFERRED, GameCenterPlayRpcCall.TaskAction.OWNER_BUSINESS,
+                )) return TaskFlowActionResult.defer(DeferredReason.PREREQUISITE_PENDING, gameAction.reason)
+                    .copy(submissionStarted = false)
             if (starTasks) return completeStarTask(item)
             if (isSupportedTaobaoVisitTask(task)) {
                 return executeTaobaoVisitTask(task, item)
@@ -1382,16 +1549,17 @@ class AntOrchard : ModelTask() {
         ): String = "${action.logName}:${item.id}:${item.raw?.optString("taskId")}:${item.actionType}:${item.status}:${item.progress.ifBlank { "NO_PROGRESS" }}"
 
         override fun onAllTasksDone(snapshot: io.github.aoguai.sesameag.task.common.TaskFlowSnapshot) {
+            if (continuation != null) return
             if (!starTasks) {
                 val tasks = latestListTaskResponse.optJSONArray("taskList")
                 val dailyQuotaExhausted = tasks != null && tasks.length() > 0 && (0 until tasks.length()).all { index ->
                     val task = tasks.optJSONObject(index) ?: return@all false
-                    val blacklisted = listOf(task.optString("taskId"), task.optString("groupId"))
-                        .filter { it.isNotBlank() }.any { TaskBlacklist.isTaskInBlacklist(moduleName, it) }
                     val limit = task.optInt("rightsTimesLimit", 0)
-                    blacklisted || (task.optString("actionType") != "ANTFARM_COLLECT_MANURE" &&
+                    val status = task.optString("taskStatus").uppercase()
+                    task.optString("actionType") != "ANTFARM_COLLECT_MANURE" &&
+                        status !in setOf("FINISHED", "COMPLETE", "WAIT_RECEIVE", "TO_RECEIVE", "UNLOCKED") &&
                         if (limit > 0) task.optInt("rightsTimes", -1) >= limit
-                        else task.optString("taskStatus") in setOf("DONE", "COMPLETED", "SUCCESS"))
+                        else status in setOf("DONE", "COMPLETED", "SUCCESS")
                 }
                 val goldenBean = Model.getModel(GoldenBeanTreasure::class.java)
                 val linkedTasksDone = goldenBean?.isEnable() != true || goldenBean.goldenBeanTreasure.value != true ||
@@ -1433,7 +1601,7 @@ class AntOrchard : ModelTask() {
             val duration = display.optJSONObject("floatBallConfig")?.optInt("floatBallDuration", 0) ?: 0
             if (duration <= 0) return null
             val contract = GameCenterPlayRpcCall.resolveContract(task, display) ?: return null
-            return contract.copy(playTime = duration.coerceAtMost(Int.MAX_VALUE - 1) + 1)
+            return contract.copy(playTime = duration)
         }
 
         private fun completeStarTask(item: TaskFlowItem): TaskFlowActionResult {
@@ -1666,11 +1834,14 @@ class AntOrchard : ModelTask() {
                 )
             if (ResChecker.checkRes(TAG, collectResp)) {
                 val collected = collectResp.optInt("collectManurePotNum", 0)
-                if (collected > 0) {
-                    Log.orchard("庄园鸡屎💩[收取肥料]#${collected}g")
-                } else {
-                    Log.orchard("庄园鸡屎💩任务：已触发收取，但本次为0g")
+                if (collected <= 0) {
+                    skipManurePotCollectThisRound = true
+                    return TaskFlowActionResult.failure(
+                        TaskRpcFailureType.BUSINESS_LIMIT, message = "收取肥料未获得增量",
+                        rpc = "AntOrchardRpcCall.collectManurePot", raw = collectResp.toString(),
+                    )
                 }
+                Log.orchard("庄园鸡屎💩[收取肥料]#${collected}g")
                 return TaskFlowActionResult.success()
             } else {
                 val resultCode = collectResp.optString("resultCode").ifBlank { collectResp.optString("code") }
@@ -1680,8 +1851,9 @@ class AntOrchard : ModelTask() {
                         .ifBlank { collectResp.optString("desc", collectResp.optString("resultDesc")) }
                 if (resultCode == "G03" || desc.contains("肥料太少")) {
                     skipManurePotCollectThisRound = true
-                    return TaskFlowActionResult.defer(
-                        deferredReason = DeferredReason.PREREQUISITE_PENDING,
+                    return TaskFlowActionResult.failure(
+                        failureType = TaskRpcFailureType.BUSINESS_LIMIT,
+                        code = resultCode,
                         message = desc.ifBlank { "肥料太少，等待后续前置动作推进" },
                         rpc = "AntOrchardRpcCall.collectManurePot",
                         raw = collectResp.toString(),
@@ -1828,9 +2000,8 @@ class AntOrchard : ModelTask() {
     }
 
     internal fun isOrchardRpcSuccessResponse(response: JSONObject): Boolean {
-        if (response.optBoolean("success") || response.optBoolean("isSuccess")) {
-            return true
-        }
+        if (!response.isNull("success")) return response.optBoolean("success")
+        if (!response.isNull("isSuccess")) return response.optBoolean("isSuccess")
 
         when (val resultCode = response.opt("resultCode")) {
             is Number -> {
@@ -1886,9 +2057,8 @@ class AntOrchard : ModelTask() {
         if (taskRequire > 0) {
             parts.add("task=${task.optInt("taskProgress", 0)}/$taskRequire")
         }
-        val awardCount = task.optInt("awardCount", task.optInt("confAwardCount", 0))
-        if (awardCount > 0) {
-            parts.add("award=$awardCount")
+        if (task.has("alreadyReceiveAwardCount")) {
+            parts.add("received=${task.optInt("alreadyReceiveAwardCount")}")
         }
         return parts.joinToString(" ")
     }
@@ -2151,10 +2321,8 @@ class AntOrchard : ModelTask() {
             ).copy(raw = simpleResp.toString())
         }
         Log.orchard("农场淘宝浏览请求已接受[${item.title}]")
-        return TaskFlowActionResult.defer(
-            deferredReason = io.github.aoguai.sesameag.task.common.DeferredReason.STATE_CONFIRMATION,
-            message = "淘宝浏览请求已受理，回查来源任务进度",
-            refreshAfterAction = true,
+        return TaskFlowActionResult.success(refreshAfterAction = true, progressChanged = false).copy(
+            rpc = "AntOrchardRpcCall.orchardSimple", submissionStarted = true,
         )
     }
 
@@ -2608,58 +2776,32 @@ class AntOrchard : ModelTask() {
         return false
     }
 
-    internal fun smashedGoldenEgg(count: Int): Boolean {
+    private fun smashedGoldenEgg(item: TaskFlowItem, count: Int): TaskFlowActionResult {
         return try {
-            var remaining = count.coerceAtLeast(0)
-            while (remaining > 0) {
-                val batchCount = remaining.coerceAtMost(10)
-                val response = AntOrchardRpcCall.smashedGoldenEgg(batchCount)
-                val jo = JSONObject(response)
-
-                if (ResChecker.checkRes(TAG, jo)) {
-                    val batchSmashedList = jo.optJSONArray("batchSmashedList") ?: JSONArray()
-                    for (i in 0 until batchSmashedList.length()) {
-                        val smashedItem = batchSmashedList.getJSONObject(i)
-                        val manureCount = smashedItem.optInt("manureCount", 0)
-                        val jackpot = smashedItem.optBoolean("jackpot", false)
-                        Log.orchard("砸出肥料 🎖️: $manureCount g" + if (jackpot) "（触发大奖）" else "")
-                    }
-                } else {
-                    Log.orchard(jo.optString("resultDesc", "未知错误"))
-                    return false
-                }
-
-                val confirmedRemaining = queryUnsmashedGoldenEggs() ?: return false
-                if (confirmedRemaining >= remaining) {
-                    Log.orchard("金蛋砸取后首页状态未推进，停止当前链路")
-                    return false
-                }
-                remaining = confirmedRemaining
-                if (remaining > 0) {
-                    // 多次砸金蛋遵守农场 executeInterval 配置，最后一次完成后不再等待。
-                    CoroutineUtils.sleepCompat(executeIntervalInt.toLong())
-                }
+            // 每批交回原任务流，用同一乐园回包同时确认已砸量和库存。
+            val response = JSONObject(AntOrchardRpcCall.smashedGoldenEgg(count))
+            if (!ResChecker.checkRes(TAG, response)) {
+                return buildOrchardTaskFailureResult(
+                    response, item.id, item.title, "smashedGoldenEgg", "AntOrchardRpcCall.smashedGoldenEgg", item,
+                )
             }
-            true
+            val batchSmashedList = response.optJSONArray("batchSmashedList") ?: JSONArray()
+            for (i in 0 until batchSmashedList.length()) {
+                val smashedItem = batchSmashedList.optJSONObject(i) ?: continue
+                val manureCount = smashedItem.optInt("manureCount", -1)
+                if (manureCount <= 0) continue
+                val jackpot = smashedItem.optBoolean("jackpot", false)
+                Log.orchard("砸出肥料 🎖️: $manureCount g" + if (jackpot) "（触发大奖）" else "")
+            }
+            TaskFlowActionResult.success(progressChanged = false).copy(submissionStarted = true)
         } catch (t: Throwable) {
             if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "smashedGoldenEgg err:", t)
-            false
+            TaskFlowActionResult.failure(
+                if (t is java.io.IOException) TaskRpcFailureType.RETRYABLE_RPC else TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
+                message = t.message.orEmpty(), rpc = "AntOrchardRpcCall.smashedGoldenEgg", raw = t.toString(),
+            )
         }
-    }
-
-    private fun queryUnsmashedGoldenEggs(): Int? {
-        val index = JSONObject(AntOrchardRpcCall.orchardIndex())
-        if (index.optString("resultCode") != "100") {
-            Log.orchard("金蛋状态回查失败: ${index.optString("resultDesc", index.toString())}")
-            return null
-        }
-        val goldenEggInfo = index.optJSONObject("goldenEggInfo")
-        if (goldenEggInfo == null || !goldenEggInfo.has("unsmashedGoldenEggs")) {
-            Log.orchard("金蛋状态回查缺少goldenEggInfo.unsmashedGoldenEggs")
-            return null
-        }
-        return goldenEggInfo.optInt("unsmashedGoldenEggs").coerceAtLeast(0)
     }
 
     internal fun syncTaobaoLimitBalloon() {
@@ -2809,10 +2951,10 @@ class AntOrchard : ModelTask() {
         ).firstOrNull { it.isNotBlank() }.orEmpty()
     }
 
-    internal fun limitedTimeChallenge() {
+    internal fun limitedTimeChallenge(dailyState: TaskFlowExecutionState) {
         try {
             TaskFlowEngine(
-                OrchardLimitedChallengeFlowAdapter(),
+                OrchardLimitedChallengeFlowAdapter(dailyState),
                 roundSleepMs = executeIntervalInt.toLong(),
             ).run()
         } catch (t: Throwable) {
@@ -2820,7 +2962,9 @@ class AntOrchard : ModelTask() {
         }
     }
 
-    private inner class OrchardLimitedChallengeFlowAdapter : TaskFlowAdapter {
+    private inner class OrchardLimitedChallengeFlowAdapter(
+        private val dailyState: TaskFlowExecutionState,
+    ) : TaskFlowAdapter {
         private val dailyTasks = OrchardDailyTaskFlowAdapter()
 
         override val moduleName: String = ORCHARD_TASK_BLACKLIST_MODULE
@@ -2910,7 +3054,7 @@ class AntOrchard : ModelTask() {
                 "SPREAD_MANURE" -> {
                     val mainBefore = Status.getIntFlagToday(StatusFlags.FLAG_ANTORCHARD_SPREAD_MANURE_COUNT) ?: 0
                     val yebBefore = Status.getIntFlagToday(StatusFlags.FLAG_ANTORCHARD_SPREAD_MANURE_COUNT_YEB) ?: 0
-                    orchardSpreadManure()
+                    orchardSpreadManure(dailyState)
                     val mainAfter = Status.getIntFlagToday(StatusFlags.FLAG_ANTORCHARD_SPREAD_MANURE_COUNT) ?: 0
                     val yebAfter = Status.getIntFlagToday(StatusFlags.FLAG_ANTORCHARD_SPREAD_MANURE_COUNT_YEB) ?: 0
                     if (mainAfter > mainBefore || yebAfter > yebBefore) {
@@ -2967,18 +3111,21 @@ class AntOrchard : ModelTask() {
         override fun logError(message: String) = Log.error(TAG, message)
     }
 
-    internal fun runCampTakeover() {
+    internal fun runCampTakeover(dailyState: TaskFlowExecutionState) {
         val level = treeLevel?.takeIf { it.isNotBlank() && it != "0" } ?: return
         try {
             PersistentScheduleRegistry.removeByDedupeKey(ApplicationHook.appContext, "orchard_${userId}::camp")
-            TaskFlowEngine(CampTakeoverTaskFlowAdapter(level), roundSleepMs = executeIntervalInt.toLong()).run()
+            TaskFlowEngine(CampTakeoverTaskFlowAdapter(level, dailyState), roundSleepMs = executeIntervalInt.toLong()).run()
         } catch (t: Throwable) {
             if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
             Log.printStackTrace(TAG, "农场营地接管失败", t)
         }
     }
 
-    private inner class CampTakeoverTaskFlowAdapter(private val level: String) : TaskFlowAdapter {
+    private inner class CampTakeoverTaskFlowAdapter(
+        private val level: String,
+        private val dailyState: TaskFlowExecutionState,
+    ) : TaskFlowAdapter {
         private val dailyTasks = OrchardDailyTaskFlowAdapter()
         override val moduleName = ORCHARD_TASK_BLACKLIST_MODULE
         override val flowName = "农场营地接管"
@@ -3032,7 +3179,7 @@ class AntOrchard : ModelTask() {
         }
 
         override fun shouldSkip(item: TaskFlowItem): Boolean = item.type != "CAMP_TAKEOVER" && dailyTasks.shouldSkip(item)
-        override fun isUnresolvedWhenSkipped(item: TaskFlowItem): Boolean = dailyTasks.isUnresolvedWhenSkipped(item)
+        override fun isUnresolvedWhenSkipped(item: TaskFlowItem, autoBlacklist: Set<String>): Boolean = dailyTasks.isUnresolvedWhenSkipped(item, autoBlacklist)
         override fun receive(item: TaskFlowItem): TaskFlowActionResult = dailyTasks.receive(item)
 
         override fun complete(item: TaskFlowItem): TaskFlowActionResult {
@@ -3050,8 +3197,13 @@ class AntOrchard : ModelTask() {
                 return TaskFlowActionResult.defer(DeferredReason.STATE_CONFIRMATION, "回查营地选奖", refreshAfterAction = true)
             }
             if (item.actionType == "SPREAD_MANURE") {
-                orchardSpreadManure()
-                return TaskFlowActionResult.defer(DeferredReason.STATE_CONFIRMATION, "回查营地施肥进度", refreshAfterAction = true)
+                val mainBefore = Status.getIntFlagToday(StatusFlags.FLAG_ANTORCHARD_SPREAD_MANURE_COUNT) ?: 0
+                val yebBefore = Status.getIntFlagToday(StatusFlags.FLAG_ANTORCHARD_SPREAD_MANURE_COUNT_YEB) ?: 0
+                orchardSpreadManure(dailyState)
+                if ((Status.getIntFlagToday(StatusFlags.FLAG_ANTORCHARD_SPREAD_MANURE_COUNT) ?: 0) <= mainBefore &&
+                    (Status.getIntFlagToday(StatusFlags.FLAG_ANTORCHARD_SPREAD_MANURE_COUNT_YEB) ?: 0) <= yebBefore
+                ) return TaskFlowActionResult.defer(DeferredReason.PREREQUISITE_PENDING, "营地施肥条件未满足")
+                return TaskFlowActionResult.success(refreshAfterAction = true, progressChanged = false)
             }
             return dailyTasks.complete(item)
         }

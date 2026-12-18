@@ -1777,6 +1777,26 @@ class AntSports : ModelTask() {
             }
 
         runCatching {
+            val holderClass = clazz.classLoader?.loadClass("com.alipay.mobile.healthcommon.obfuscated.c.a")
+                ?: return@runCatching
+            for (fieldName in listOf("a", "f198771a")) {
+                val field = try {
+                    holderClass.getDeclaredField(fieldName)
+                } catch (_: NoSuchFieldException) {
+                    continue
+                }
+                if (!Modifier.isStatic(field.modifiers)) continue
+                field.isAccessible = true
+                val instance = field.get(null)
+                if (clazz.isInstance(instance)) instances.add(instance)
+            }
+        }.onFailure {
+            if (it !is ClassNotFoundException) {
+                Log.printStackTrace(TAG, "主动同步持有类实例读取失败[class=${clazz.name}]", it)
+            }
+        }
+
+        runCatching {
             val constructor = clazz.getDeclaredConstructor()
             constructor.isAccessible = true
             instances.add(constructor.newInstance())
@@ -1955,8 +1975,8 @@ class AntSports : ModelTask() {
             return true
         }
 
-        override fun isUnresolvedWhenSkipped(item: TaskFlowItem): Boolean =
-            mapPhase(item) != TaskFlowPhase.TERMINAL && !super<TaskFlowAdapter>.isBlacklisted(item)
+        override fun isUnresolvedWhenSkipped(item: TaskFlowItem, autoBlacklist: Set<String>): Boolean =
+            mapPhase(item) != TaskFlowPhase.TERMINAL && !super<TaskFlowAdapter>.isBlacklisted(item, autoBlacklist)
 
         override fun receive(item: TaskFlowItem): TaskFlowActionResult {
             val taskDetail = item.raw ?: return missingRawResult(item, "receive")

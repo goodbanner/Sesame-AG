@@ -1,7 +1,6 @@
 package io.github.aoguai.sesameag.task.common
 
 import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
-import io.github.aoguai.sesameag.hook.AccountSessionIdentity
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
 import io.github.aoguai.sesameag.task.antFarm.AntFarm
 import io.github.aoguai.sesameag.util.GameTask
@@ -27,21 +26,25 @@ object NonDurationGameTask {
     /** 执行和所属模块回查使用同一份动作合同。 */
     fun resolve(game: GameTask, vararg roots: JSONObject?, channel: String = "", detail: String = ""): Contract {
         val descriptor = GameCenterPlayRpcCall.describeTask(*roots).copy(gameAppId = game.appId)
-        val actionChannel = descriptor.urlParameters["channel"].orEmpty()
-            .ifBlank { channel.ifBlank { game.channel } }
-        val objects = descriptor.objects.toMutableList()
         val originalMap = descriptor.urlParameters["originalMap"]?.let {
             runCatching { JSONObject(it) }.getOrNull()
         }
+        val actionChannel = originalMap?.optString("channel").orEmpty()
+            .ifBlank { descriptor.urlParameters["channel"].orEmpty() }
+            .ifBlank { channel.ifBlank { game.channel } }
+        val objects = descriptor.objects.toMutableList()
         originalMap?.let { objects += it }
         objects += JSONObject(descriptor.urlParameters)
         val componentScene = descriptor.componentScene
         val supplied = objects.firstOrNull {
             it.optJSONObject("externalGameCenterTaskComponentVO") != null ||
+                it.optJSONObject("outerTaskComponentVO") != null ||
                 it.optJSONObject("ladderTaskComponentVO") != null ||
                 it.optJSONObject("gameP2eComponentVO") != null
         }
-        val componentContract = supplied != null || componentScene in setOf("ladder_task", "EXTERNAL_GAME_CENTER_TASK", "P2E")
+        val componentContract = supplied != null || componentScene in setOf(
+            "ladder_task", "EXTERNAL_GAME_CENTER_TASK", "outer_multi_type_task", "P2E",
+        )
         val actions = linkedMapOf<String, Int>()
         for (task in objects) {
             val (action, count) = GameCenterPlayRpcCall.nonDurationAction(task, game.appId) ?: continue
@@ -64,9 +67,10 @@ object NonDurationGameTask {
         } else {
             val ack = GameCenterPlayRpcCall.queryNonDurationTasks(descriptor, actionChannel)
             if (!ack.accepted) {
-                Log.error("NonDurationGameTask", "游戏组件查询失败：${ack.raw} $detail")
+                val code = ack.response?.let(RpcOfflineRisk::extractCode).orEmpty()
+                Log.error("NonDurationGameTask", "游戏组件查询失败 type=${ack.failureType} code=${code.ifBlank { "UNKNOWN" }} $detail")
                 return Contract(descriptor, actionChannel, actions, componentTasks, "", ack.raw,
-                    TaskFlowActionResult.failure(ack.failureType, raw = ack.raw,
+                    TaskFlowActionResult.failure(ack.failureType, code = code, raw = ack.raw,
                         message = "游戏组件查询失败", rpc = "queryGameComponent", detail = detail))
             }
             componentRaw = ack.raw
@@ -74,20 +78,24 @@ object NonDurationGameTask {
         }
         val componentKey = when (componentScene) {
             "EXTERNAL_GAME_CENTER_TASK" -> "externalGameCenterTaskComponentVO"
+            "outer_multi_type_task" -> "outerTaskComponentVO"
             "ladder_task" -> "ladderTaskComponentVO"
             "P2E" -> "gameP2eComponentVO"
             else -> when {
                 data?.has("externalGameCenterTaskComponentVO") == true -> "externalGameCenterTaskComponentVO"
+                data?.has("outerTaskComponentVO") == true -> "outerTaskComponentVO"
                 data?.has("gameP2eComponentVO") == true -> "gameP2eComponentVO"
                 else -> "ladderTaskComponentVO"
             }
         }
-        val tasks = data?.optJSONObject(componentKey)?.optJSONArray(
-            if (componentKey == "gameP2eComponentVO") "taskList" else "mainTaskList",
-        )
+        val component = data?.optJSONObject(componentKey)
+        val tasks = if (componentKey == "outerTaskComponentVO") {
+            component?.optJSONObject("gameTaskModule")?.optJSONArray("gameTasks")
+        } else component?.optJSONArray(if (componentKey == "gameP2eComponentVO") "taskList" else "mainTaskList")
         val requestedTaskIds = objects.map { it.optString("taskId") }.filter(String::isNotBlank).toSet()
         val matching = (0 until (tasks?.length() ?: 0)).mapNotNull { tasks?.optJSONObject(it) }
             .filter { it.optString("appId") == game.appId ||
+                componentKey == "outerTaskComponentVO" && it.optString("taskId").substringBefore("__") == game.appId ||
                 componentKey == "gameP2eComponentVO" && it.optString("taskId").split("@").getOrNull(2) == game.appId }
             .mapNotNull { task -> GameCenterPlayRpcCall.nonDurationAction(task, game.appId)?.let { task to it } }
             .filter { (task, action) -> actions.isEmpty() || action.first in actions &&
@@ -116,12 +124,11 @@ object NonDurationGameTask {
             val missingDetail = "$detail appId=${game.appId} channel=$actionChannel taskIds=" +
                 objects.map { it.optString("taskId").ifBlank { it.optString("taskType") } }
                     .filter { it.isNotBlank() }.distinct().joinToString()
-            Log.error("NonDurationGameTask", "游戏任务缺少明确动作协议，尚未发起厂商上报：$missingDetail raw=$componentRaw")
             return Contract(descriptor, actionChannel, actions, componentTasks, componentKey, componentRaw,
-                TaskFlowActionResult.failure(TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
+                TaskFlowActionResult.failure(TaskRpcFailureType.BUSINESS_LIMIT,
                 code = "GAME_ACTION_CONTRACT_MISSING",
                 message = "缺少任务动作、游戏组件动作或该任务的固定动作映射，尚未发起厂商上报",
-                rpc = "queryGameComponent", raw = componentRaw, detail = missingDetail))
+                rpc = "queryGameComponent", raw = componentRaw, detail = missingDetail).copy(submissionStarted = false))
         }
         return Contract(descriptor, actionChannel, actions, componentTasks, componentKey, componentRaw)
     }
@@ -141,31 +148,46 @@ object NonDurationGameTask {
                 rpc = "GameTask.reportDetailed", detail = detail, stopCurrentRound = true,
             )
         }
-        val identity = AccountSessionIdentity(session.userId, session.sessionEpoch)
         val contract = resolve(game, *roots, channel = channel, detail = detail)
-        contract.failure?.let { return it.copy(submissionStarted = false) }
+        var actionFailure = contract.failure?.copy(submissionStarted = false)
+        if (actionFailure != null && actionFailure.code != "GAME_ACTION_CONTRACT_MISSING") return actionFailure
         val descriptor = contract.descriptor
         val actionChannel = contract.channel
         val actions = contract.actions
         val componentTasks = contract.componentTasks
         val componentKey = contract.componentKey
         val taskListKey = if (componentKey == "gameP2eComponentVO") "taskList" else "mainTaskList"
-        val initialTasks = runCatching {
-            JSONObject(contract.raw).optJSONObject("data")?.optJSONObject(componentKey)?.optJSONArray(taskListKey)
-        }.getOrNull()
+        val initialComponent = runCatching { JSONObject(contract.raw) }.getOrNull()
+        val initialTasks = initialComponent?.optJSONObject("data")?.optJSONObject(componentKey)?.let { component ->
+            if (componentKey == "outerTaskComponentVO") component.optJSONObject("gameTaskModule")?.optJSONArray("gameTasks")
+            else component.optJSONArray(taskListKey)
+        }
         if (!AccountSessionCoordinator.isCurrentSession(session.userId, session.sessionEpoch) || ApplicationHookConstants.isOffline()) {
             return TaskFlowActionResult.failure(TaskRpcFailureType.BUSINESS_LIMIT,
                 message = "账号会话已变化或已离线", detail = detail, stopCurrentRound = true)
         }
         var reportsAttempted = 0
-        // 警告：上报失败立即返回，禁止在 finally 中回查或尝试领奖恢复。
-        var businessConfirmed = false
+        // 失败后停止动作，不回查该动作；提交前已就绪的奖励独立处理。
+        var businessConfirmed: Boolean? = false
         var contractProgressed = false
-        var remainingContract = false
         var reportsAccepted = 0
+        var latestComponent: JSONObject? = null
+        val stopped = TaskBlacklist.getBlacklist("NonDurationGameTask").toMutableSet()
+        // 仅在本次仍缺少同一条件时去重，组件返回了有效动作时不受旧记录影响。
+        val missingAction = "missingAction:${game.appId}:$actionChannel:$componentKey"
+        if (actionFailure?.code == "GAME_ACTION_CONTRACT_MISSING") {
+            if (missingAction in stopped) {
+                actionFailure = TaskFlowActionResult.defer(DeferredReason.PREREQUISITE_PENDING,
+                    "当前组件仍无可执行动作", detail = detail).copy(submissionStarted = false)
+            } else {
+                stopped.add(missingAction)
+                TaskBlacklist.addToBlacklist("NonDurationGameTask", missingAction, game.title)
+            }
+        }
         for ((action, count) in actions) {
             if (count == 0) continue
-            var actionRemaining = count
+            val vendorAction = "vendor:${game.sdk}:${game.appId}:$actionChannel:$action"
+            if (vendorAction in stopped) continue
             val report = game.reportDetailed(
                 actionFinishChannel = actionChannel, logger = logger,
                 actionCode = action, reportCount = count.takeIf { it >= 0 },
@@ -174,33 +196,55 @@ object NonDurationGameTask {
                         !AccountSessionCoordinator.isCurrentSession(session.userId, session.sessionEpoch)) null
                     else {
                         val confirmed = confirmProgress?.invoke()
-                        if (confirmProgress != null && confirmed == null) return@progress null
+                        if (confirmProgress != null && confirmed == null) {
+                            // 业务结果不明时不能当作明确未完成，再继续提交下一种动作。
+                            if (businessConfirmed != true) businessConfirmed = null
+                            return@progress null
+                        }
                         if (confirmed == true) businessConfirmed = true
+                        latestComponent = null
                         val actionComplete = if (action in componentTasks && confirmed != true) {
                             val refreshed = GameCenterPlayRpcCall.queryNonDurationTasks(descriptor, actionChannel)
+                            if (refreshed.accepted) latestComponent = refreshed.response
                             val tasks = refreshed.response?.optJSONObject("data")
-                                ?.optJSONObject(componentKey)?.optJSONArray(taskListKey)
+                                ?.optJSONObject(componentKey)?.let { component ->
+                                    if (componentKey == "outerTaskComponentVO") component.optJSONObject("gameTaskModule")?.optJSONArray("gameTasks")
+                                    else component.optJSONArray(taskListKey)
+                                }
                             if (!refreshed.accepted || tasks == null) null
                             else {
                                 val matching = (0 until tasks.length()).mapNotNull { tasks.optJSONObject(it) }
                                     .filter { it.optString("taskId") in componentTasks.getValue(action) &&
-                                        (it.optString("appId") == game.appId || componentKey == "gameP2eComponentVO") }
+                                        (it.optString("appId") == game.appId || componentKey in setOf("gameP2eComponentVO", "outerTaskComponentVO")) }
                                     .mapNotNull { task -> GameCenterPlayRpcCall.nonDurationAction(task, game.appId)?.let { task to it } }
                                     .filter { it.second.first == action }
-                                if (matching.isEmpty()) null else {
+                                // 同名任务跨活动、周期或档位不能互认。缺项或重名时保留未知，不用剩余数推算整组完成。
+                                val ids = componentTasks.getValue(action)
+                                val original = (0 until (initialTasks?.length() ?: 0)).mapNotNull { initialTasks?.optJSONObject(it) }
+                                    .filter { it.optString("taskId") in ids && GameCenterPlayRpcCall.nonDurationAction(it, game.appId)?.first == action }
+                                val pairs = ids.mapNotNull { id ->
+                                    val previous = original.singleOrNull { it.optString("taskId") == id } ?: return@mapNotNull null
+                                    val task = matching.singleOrNull { it.first.optString("taskId") == id }?.first ?: return@mapNotNull null
+                                    if (previous.optString("appId") != task.optString("appId") ||
+                                        previous.optString("activityId") != task.optString("activityId") ||
+                                        previous.optString("periodId") != task.optString("periodId") ||
+                                        previous.optString("recordId") != task.optString("recordId") ||
+                                        previous.optInt("taskIndex", -1) != task.optInt("taskIndex", -1)
+                                    ) return@mapNotNull null
+                                    previous to task
+                                }
+                                if (pairs.size != ids.size) null else {
                                     val remaining = if (matching.any { it.second.second < 0 }) -1 else matching.maxOf { it.second.second }
-                                    val currentProgressIncreased = matching.any { (task, _) ->
-                                        val previous = (0 until (initialTasks?.length() ?: 0)).mapNotNull { initialTasks?.optJSONObject(it) }
-                                            .firstOrNull { it.optString("taskId") == task.optString("taskId") }
-                                        val before = previous?.optJSONObject("taskProgressVO")?.optInt("currentProgress", -1)
-                                            ?: previous?.optInt("currentProgress", -1) ?: -1
-                                        val after = task.optJSONObject("taskProgressVO")?.optInt("currentProgress", -1)
-                                            ?: task.optInt("currentProgress", -1)
-                                        before >= 0 && after > before
+                                    val componentAdvanced = pairs.any { (previous, task) ->
+                                        val before = previous.optJSONObject("taskProgressVO")?.optInt("currentProgress", -1)?.takeIf { it >= 0 }
+                                            ?: previous.optInt("currentProgress", previous.optInt("currTaskActionCnt", -1))
+                                        val after = task.optJSONObject("taskProgressVO")?.optInt("currentProgress", -1)?.takeIf { it >= 0 }
+                                            ?: task.optInt("currentProgress", task.optInt("currTaskActionCnt", -1))
+                                        val becameComplete = previous.optString("taskStatus") in setOf("TODO", "WAIT_COMPLETE", "NOT_TRIGGER") &&
+                                            task.optString("taskStatus") in setOf("FINISHED", "RECEIVED", "COMPLETED", "DONE")
+                                        becameComplete || before >= 0 && after > before
                                     }
-                                    contractProgressed = contractProgressed || currentProgressIncreased ||
-                                        remaining == 0 || count >= 0 && remaining >= 0 && remaining < count
-                                    actionRemaining = remaining
+                                    contractProgressed = contractProgressed || componentAdvanced || count > 0 && remaining == 0
                                     if (count >= 0 && remaining < 0) null else remaining == 0
                                 }
                             }
@@ -208,7 +252,7 @@ object NonDurationGameTask {
                         if (ApplicationHookConstants.isOffline() ||
                             !AccountSessionCoordinator.isCurrentSession(session.userId, session.sessionEpoch)) null
                         else if (confirmed == true) true
-                        else if (confirmProgress != null && confirmed == null || action in componentTasks && actionComplete == null) null
+                        else if (action in componentTasks && actionComplete == null) null
                         else actionComplete == true
                     }
                 },
@@ -216,144 +260,244 @@ object NonDurationGameTask {
             reportsAccepted += report.successfulReports
             reportsAttempted += report.attemptedReports
             val actionDetail = "$detail appId=${game.appId} channel=$actionChannel action=$action remaining=${count.takeIf { it >= 0 }?.toString() ?: "unknown"} reports=${report.successfulReports}/${report.reportLimit}"
+            // 上报未成功就返回失败；已发送、空回包或无错误码均不得改成待确认或补查挽救。
             if (!report.accepted) {
                 if (report.failureCode == MiniGameVendorReporter.ROLE_CONTEXT_MISSING && reportsAttempted == 0) {
-                    logger("游戏任务[本轮跳过] ${report.failureMessage} $actionDetail")
-                    return TaskFlowActionResult.success(progressChanged = false).copy(submissionStarted = false)
+                    val missingRole = "missingRole:${game.appId}:$actionChannel"
+                    if (missingRole in stopped) {
+                        actionFailure = TaskFlowActionResult.defer(DeferredReason.PREREQUISITE_PENDING,
+                            "当前游戏仍缺少角色信息", detail = detail).copy(submissionStarted = false)
+                        break
+                    }
+                    stopped.add(missingRole)
+                    TaskBlacklist.addToBlacklist("NonDurationGameTask", missingRole, game.title)
                 }
-                Log.error("NonDurationGameTask", "${report.failureMessage} code=${report.failureCode} raw=${report.failureRaw} $actionDetail")
+                Log.error("NonDurationGameTask", "${report.failureMessage} code=${report.failureCode} $actionDetail")
                 val response = runCatching { JSONObject(report.failureRaw) }.getOrNull()
-                return TaskFlowActionResult.failure(
-                    failureType = if (response?.let(RpcOfflineRisk::isOfflineRisk) == true ||
-                        report.failureCode in setOf("401", "403")) TaskRpcFailureType.BUSINESS_LIMIT
-                        else if (report.failureCode in setOf("10005", "isv.code-invalid")) TaskRpcFailureType.NON_RETRYABLE_INVALID
-                        else GameCenterPlayRpcCall.classify(report.failureRaw),
+                val contractRejected = report.failureCode in setOf(
+                    "1002", "1003", "1035", "10865", "ACTION_CODE_ERROR", TaskRpcFailureType.NON_RETRYABLE_INVALID.name,
+                )
+                val failureType = when {
+                    response?.let(RpcOfflineRisk::isOfflineRisk) == true ||
+                        report.failureCode in setOf("401", "403", MiniGameVendorReporter.ROLE_CONTEXT_MISSING) ->
+                        TaskRpcFailureType.BUSINESS_LIMIT
+                    report.failureCode == TaskRpcFailureType.UNSUPPORTED_NO_CLOSURE.name ->
+                        TaskRpcFailureType.UNSUPPORTED_NO_CLOSURE
+                    response != null && !response.isNull("shouldRetry") ->
+                        if (response.optBoolean("shouldRetry")) TaskRpcFailureType.RETRYABLE_RPC
+                        else TaskRpcFailureType.NON_RETRYABLE_INVALID
+                    report.failureCode == TaskRpcFailureType.RETRYABLE_RPC.name ||
+                        report.failureCode == "429" || response?.optBoolean("retryable") == true ||
+                        response?.optBoolean("retriable") == true -> TaskRpcFailureType.RETRYABLE_RPC
+                    contractRejected || report.failureCode in setOf("10005", "isv.code-invalid") ->
+                        TaskRpcFailureType.NON_RETRYABLE_INVALID
+                    else -> GameCenterPlayRpcCall.classify(report.failureRaw)
+                }
+                // 只共享同一厂商、游戏、渠道和动作的明确拒绝，不共享所属任务的进度或领奖失败。
+                if ((failureType == TaskRpcFailureType.UNSUPPORTED_NO_CLOSURE ||
+                        failureType == TaskRpcFailureType.NON_RETRYABLE_INVALID && contractRejected) &&
+                    !ApplicationHookConstants.isOffline() &&
+                    AccountSessionCoordinator.isCurrentSession(session.userId, session.sessionEpoch)
+                ) {
+                    stopped.add(vendorAction)
+                    TaskBlacklist.addToBlacklist("NonDurationGameTask", vendorAction, game.title)
+                }
+                actionFailure = TaskFlowActionResult.failure(
+                    failureType = failureType,
                     code = report.failureCode, message = report.failureMessage, raw = report.failureRaw,
                     rpc = "GameTask.reportDetailed", detail = actionDetail,
-                    stopCurrentRound = report.stopCurrentRound,
-                    continueCurrentRoundOnFailure = !report.stopCurrentRound,
-                ).copy(refreshAfterAction = false, progressChanged = false,
-                    submissionStarted = reportsAttempted > 0)
+                    stopCurrentRound = ApplicationHookConstants.isOffline() ||
+                        !AccountSessionCoordinator.isCurrentSession(session.userId, session.sessionEpoch),
+                    continueCurrentRoundOnFailure = true,
+                ).copy(submissionStarted = reportsAttempted > 0)
+                if (report.stopCurrentRound) return actionFailure
+                break
             }
-            remainingContract = remainingContract || action in componentTasks && actionRemaining != 0
-            if (businessConfirmed || game.sdk == "tuyoo" || game.sdk == "yxmys") break
+            if (businessConfirmed != false || game.sdk == "tuyoo" || game.sdk == "yxmys") break
         }
         if (!ApplicationHookConstants.isOffline() &&
             AccountSessionCoordinator.isCurrentSession(session.userId, session.sessionEpoch)) {
             try {
-                val response = if (reportsAttempted > 0) {
+                val response = if (actionFailure != null || reportsAttempted == 0) initialComponent
+                else if (componentKey != "ladderTaskComponentVO" &&
+                    initialComponent?.optJSONObject("data")?.has("ladderTaskComponentVO") != true
+                ) latestComponent
+                else latestComponent ?: run {
                     val refreshed = GameCenterPlayRpcCall.queryNonDurationTasks(descriptor, actionChannel)
-                    if (!refreshed.accepted) return TaskFlowActionResult.failure(
-                        refreshed.failureType, message = "游戏组件查询失败，不再继续回查",
-                        rpc = "queryGameComponent", raw = refreshed.raw, detail = detail,
-                    )
-                    refreshed.response
-                } else runCatching { JSONObject(contract.raw) }.getOrNull()
+                    if (!refreshed.accepted) {
+                        Log.error("NonDurationGameTask", "游戏好礼查询失败 type=${refreshed.failureType}")
+                        TaskExecutionReport.current()?.recordException()
+                        null
+                    } else refreshed.response
+                }
                 val ladder = response?.optJSONObject("data")?.optJSONObject("ladderTaskComponentVO")
                 val mainActivityId = ladder?.optString("mainActivityId").orEmpty()
-                val mainTasks = ladder?.optJSONArray("mainTaskList")
-                val tasks = (0 until (mainTasks?.length() ?: 0)).mapNotNull { mainTasks?.optJSONObject(it) } +
-                    listOfNotNull(ladder?.optJSONObject("subTask"))
-                for (task in tasks) {
-                    if (task.optString("taskStatus") != "COMPLETED" || task.optString("appId") != game.appId) continue
+                val listedTasks = listOfNotNull(ladder?.optJSONArray("mainTaskList"), ladder?.optJSONArray("allTasks"))
+                    .flatMap { list -> (0 until list.length()).mapNotNull { list.optJSONObject(it) } } +
+                    listOfNotNull(ladder?.optJSONObject("subTask"), ladder?.optJSONObject("undertakeTask"))
+                // 同档多奖品分别判断；同一奖品跨列表状态冲突时，不能凭列表顺序认定已领或未领。
+                val listedPrizes = linkedMapOf<String, Pair<JSONObject, JSONObject>?>()
+                for (task in listedTasks) {
+                    if (task.optString("appId") != game.appId) continue
+                    val module = task.optString("taskModuleType")
+                    val activity = task.optString("activityId")
+                    val taskId = task.optString("taskId")
+                    val taskIndex = task.optInt("taskIndex", -1)
                     val prizes = task.optJSONArray("fixedPrizeList") ?: continue
                     for (i in 0 until prizes.length()) {
-                        if (ApplicationHookConstants.isOffline() ||
-                            !AccountSessionCoordinator.isCurrentSession(session.userId, session.sessionEpoch)) break
                         val prize = prizes.optJSONObject(i) ?: continue
-                        if (!prize.has("receivedPrize") || prize.optBoolean("receivedPrize")) continue
                         val prizeId = prize.optString("prizeId")
-                        if (mainActivityId.isBlank() || prizeId.isBlank() || task.optString("activityId").isBlank() ||
-                            task.optString("taskModuleType").isBlank() || !task.has("taskIndex")) {
-                            Log.error("NonDurationGameTask", "游戏好礼缺少领奖参数 task=$task prize=$prize")
+                        if (mainActivityId.isBlank() || prizeId.isBlank() || module.isBlank() || taskIndex < 0 ||
+                            (if (module == "UNDERTAKE_TASK") taskId.isBlank() else activity.isBlank())
+                        ) {
+                            Log.error("NonDurationGameTask", "游戏好礼领取信息不完整 taskIndex=$taskIndex prize=${prize.optString("prizeName")}")
                             continue
                         }
-                        val prizeKey = "$mainActivityId:${task.optString("activityId")}:${game.appId}:" +
-                            "${task.optString("taskModuleType")}:${task.optInt("taskIndex")}:$prizeId"
-                        if (TaskBlacklist.isTaskInBlacklist("NonDurationGameTask", prizeKey)) continue
-                        try {
-                            if (prize.optString("prizeName") == "饲料") {
-                                val grams = prize.optString("prizeAmount").toIntOrNull()
-                                if (grams == null || grams <= 0 || AntFarm.instance?.prepareFarmAwardCapacity(grams) != true) {
-                                    logger("游戏好礼[未提交饲料领取] 奖励数量或可用容量不足以确认 prizeId=$prizeId")
-                                    continue
-                                }
-                                if (ApplicationHookConstants.isOffline() ||
-                                    !AccountSessionCoordinator.isCurrentSession(session.userId, session.sessionEpoch)) break
-                            }
-                            val receipt = GameCenterPlayRpcCall.receiveLadderTaskPrize(task, mainActivityId, prizeId)
-                            if (ApplicationHookConstants.isOffline() ||
-                                !AccountSessionCoordinator.isCurrentSession(session.userId, session.sessionEpoch)) break
-                            if (!receipt.accepted) {
-                                Log.error("NonDurationGameTask", "游戏好礼领取失败 prizeId=$prizeId raw=${receipt.raw}")
-                                AccountSessionCoordinator.withCurrentSession(identity) {
-                                    TaskBlacklist.addToBlacklist("NonDurationGameTask", prizeKey, "游戏好礼")
-                                }
-                                TaskExecutionReport.current()?.recordException()
+                        val key = "$mainActivityId:$activity:${game.appId}:$module:$taskIndex:$taskId:$prizeId"
+                        val previous = listedPrizes[key]
+                        if (previous == null && key in listedPrizes) continue
+                        val before = previous?.second?.opt("receivedPrize") as? Boolean
+                        val received = prize.opt("receivedPrize") as? Boolean
+                        if (before != null && received != null && before != received) {
+                            listedPrizes[key] = null
+                            Log.error("NonDurationGameTask", "游戏好礼领取状态冲突 taskIndex=$taskIndex prizeId=$prizeId")
+                            continue
+                        }
+                        if (before == true) continue
+                        if (previous == null || received == true || received == false && before == null ||
+                            task.optString("taskStatus") == "COMPLETED" &&
+                            (received == false || before == null && previous.first.optString("taskStatus") != "COMPLETED")
+                        ) listedPrizes[key] = task to prize
+                    }
+                }
+                val acceptedPrizes = mutableMapOf<String, Pair<JSONObject, JSONObject>>()
+                for ((prizeKey, entry) in listedPrizes) {
+                    if (entry == null) continue
+                    if (ApplicationHookConstants.isOffline() ||
+                        !AccountSessionCoordinator.isCurrentSession(session.userId, session.sessionEpoch)) break
+                    val (task, prize) = entry
+                    val prizeId = prize.optString("prizeId")
+                    if (task.optString("taskModuleType") == "UNDERTAKE_TASK") {
+                        val state = when {
+                            prize.opt("receivedPrize") == true -> "已领取"
+                            task.optString("taskStatus") == "IN_PROGRESS" -> "未达标"
+                            task.optString("taskStatus") != "COMPLETED" -> "资格未知"
+                            prize.opt("receivedPrize") == false -> "已达标，尚未领取"
+                            else -> "已达标，领取状态未知"
+                        }
+                        logger("限时游戏好礼[${task.optString("taskName")} / ${prize.optString("prizeName")}] $state")
+                    }
+                    if (task.optString("taskStatus") != "COMPLETED" || prize.opt("receivedPrize") != false ||
+                        TaskBlacklist.isTaskInBlacklist("NonDurationGameTask", prizeKey, stopped)) continue
+                    try {
+                        if (prize.optString("prizeName") == "饲料") {
+                            val grams = prize.optString("prizeAmount").toIntOrNull()
+                            if (grams == null || grams <= 0 || AntFarm.instance?.prepareFarmAwardCapacity(grams) != true) {
+                                logger("游戏好礼[未提交饲料领取] 奖励数量或可用容量不足以确认 prizeId=$prizeId")
                                 continue
                             }
-                            val refreshed = GameCenterPlayRpcCall.queryNonDurationTasks(descriptor, actionChannel)
-                            val current = refreshed.response?.optJSONObject("data")?.optJSONObject("ladderTaskComponentVO")
-                            val currentMainTasks = current?.optJSONArray("mainTaskList")
-                            val currentTasks = (0 until (currentMainTasks?.length() ?: 0))
-                                .mapNotNull { currentMainTasks?.optJSONObject(it) } + listOfNotNull(current?.optJSONObject("subTask"))
-                            val currentPrizes = currentTasks.firstOrNull {
-                                it.optString("activityId") == task.optString("activityId") &&
-                                    it.optString("appId") == game.appId &&
-                                    it.optInt("taskIndex", -1) == task.optInt("taskIndex", -2) &&
-                                    it.optString("taskModuleType") == task.optString("taskModuleType")
-                            }?.optJSONArray("fixedPrizeList")
-                            val received = refreshed.accepted && (0 until (currentPrizes?.length() ?: 0)).any {
-                                val item = currentPrizes?.optJSONObject(it)
-                                item?.optString("prizeId") == prizeId && item.optBoolean("receivedPrize")
+                            if (ApplicationHookConstants.isOffline() ||
+                                !AccountSessionCoordinator.isCurrentSession(session.userId, session.sessionEpoch)) break
+                        }
+                        val receipt = GameCenterPlayRpcCall.receiveLadderTaskPrize(task, mainActivityId, prizeId)
+                        if (ApplicationHookConstants.isOffline() ||
+                            !AccountSessionCoordinator.isCurrentSession(session.userId, session.sessionEpoch)) break
+                        if (!receipt.accepted) {
+                            Log.error("NonDurationGameTask", "游戏好礼领取失败 taskIndex=${task.optInt("taskIndex")} prize=${prize.optString("prizeName")} type=${receipt.failureType}")
+                            if (receipt.failureType == TaskRpcFailureType.NON_RETRYABLE_INVALID) {
+                                stopped.add(prizeKey)
+                                TaskBlacklist.addToBlacklist("NonDurationGameTask", prizeKey, task.optString("taskName"))
                             }
-                            if (received) logger("游戏任务好礼🎁[${task.optString("taskName")}]#${prize.optString("prizeName")}${prize.optString("prizeAmount")}")
-                            else {
-                                Log.error("NonDurationGameTask", "游戏好礼未确认领取 prizeId=$prizeId taskIndex=${task.optInt("taskIndex")} receipt=${receipt.raw} query=${refreshed.raw}")
-                                if (!ApplicationHookConstants.isOffline()) {
-                                    AccountSessionCoordinator.withCurrentSession(identity) {
-                                        TaskBlacklist.addToBlacklist("NonDurationGameTask", prizeKey, "游戏好礼")
-                                    }
-                                    TaskExecutionReport.current()?.recordException()
+                            TaskExecutionReport.current()?.recordException()
+                            continue
+                        }
+                        acceptedPrizes[prizeKey] = task to prize
+                    } catch (t: Throwable) {
+                        if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
+                        TaskExecutionReport.current()?.recordException()
+                        Log.printStackTrace("NonDurationGameTask", "游戏好礼领取异常 prizeId=$prizeId", t)
+                    }
+                }
+                if (acceptedPrizes.isNotEmpty() && !ApplicationHookConstants.isOffline() &&
+                    AccountSessionCoordinator.isCurrentSession(session.userId, session.sessionEpoch)
+                ) {
+                    val refreshed = GameCenterPlayRpcCall.queryNonDurationTasks(descriptor, actionChannel)
+                    val current = refreshed.response?.optJSONObject("data")?.optJSONObject("ladderTaskComponentVO")
+                    val currentTasks = listOfNotNull(current?.optJSONArray("mainTaskList"), current?.optJSONArray("allTasks"))
+                        .flatMap { list -> (0 until list.length()).mapNotNull { list.optJSONObject(it) } } +
+                        listOfNotNull(current?.optJSONObject("subTask"), current?.optJSONObject("undertakeTask"))
+                    val sameActivity = current?.optString("mainActivityId") == mainActivityId
+                    val states = mutableMapOf<String, Boolean?>()
+                    if (refreshed.accepted && sameActivity) {
+                        for (updated in currentTasks) {
+                            if (updated.optString("appId") != game.appId) continue
+                            val activity = updated.optString("activityId")
+                            val module = updated.optString("taskModuleType")
+                            val taskIndex = updated.optInt("taskIndex", -1)
+                            val taskId = updated.optString("taskId")
+                            val rewards = updated.optJSONArray("fixedPrizeList") ?: continue
+                            for (index in 0 until rewards.length()) {
+                                val reward = rewards.optJSONObject(index) ?: continue
+                                val received = reward.opt("receivedPrize") as? Boolean ?: continue
+                                val prizeId = reward.optString("prizeId")
+                                val key = "$mainActivityId:$activity:${game.appId}:$module:$taskIndex:$taskId:$prizeId"
+                                if (key !in acceptedPrizes) continue
+                                // 未出现、明确未领、明确已领和多处回执冲突是四种不同结果。
+                                if (key !in states) states[key] = received
+                                else if (states[key] != received) states[key] = null
+                            }
+                        }
+                    }
+                    for ((prizeKey, entry) in acceptedPrizes) {
+                        val (task, prize) = entry
+                        val prizeId = prize.optString("prizeId")
+                        val received = states[prizeKey]
+                        if (received == true) {
+                            logger("游戏任务好礼🎁[${task.optString("taskName")}]#已领取${prize.optString("prizeName")}")
+                        } else {
+                            val reason = when {
+                                !refreshed.accepted -> "回查失败"
+                                !sameActivity -> "未返回原活动"
+                                prizeKey !in states -> "缺少原奖品领取状态"
+                                received == null -> "原奖品领取状态冲突"
+                                else -> "原奖品仍未领取"
+                            }
+                            Log.error("NonDurationGameTask", "游戏好礼未确认领取 taskIndex=${task.optInt("taskIndex")} prizeId=$prizeId reason=$reason")
+                            if (!ApplicationHookConstants.isOffline() &&
+                                AccountSessionCoordinator.isCurrentSession(session.userId, session.sessionEpoch)
+                            ) {
+                                if (stopped.add(prizeKey)) {
+                                    TaskBlacklist.addBlacklistEntry("NonDurationGameTask", prizeKey)
                                 }
+                                if (!refreshed.accepted) TaskExecutionReport.current()?.recordException()
                             }
-                        } catch (t: Throwable) {
-                            if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
-                            if (!ApplicationHookConstants.isOffline()) {
-                                TaskExecutionReport.current()?.ensureCurrent()
-                                AccountSessionCoordinator.withCurrentSession(identity) {
-                                    TaskBlacklist.addToBlacklist("NonDurationGameTask", prizeKey, "游戏好礼")
-                                }
-                                TaskExecutionReport.current()?.recordException()
-                            }
-                            Log.printStackTrace("NonDurationGameTask", "游戏好礼领取异常 prizeId=$prizeId", t)
                         }
                     }
                 }
             } catch (t: Throwable) {
                 if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
                 Log.printStackTrace("NonDurationGameTask", "游戏好礼回查异常", t)
-                return TaskFlowActionResult.failure(
-                    TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW, message = "游戏好礼查询异常：${t.message}",
-                    rpc = "queryGameComponent", detail = detail,
-                )
+                TaskExecutionReport.current()?.recordException()
             }
         }
+        actionFailure?.let { return it }
+        // 零剩余动作不产生新请求或新进度；禁止为此新增待确认、补报或续接，只保留正常业务刷新。
         if (actions.values.all { it == 0 }) {
-            return TaskFlowActionResult.defer(DeferredReason.PREREQUISITE_PENDING,
-                message = "对应游戏组件已无剩余动作，本轮未发起上报",
-                rpc = "queryGameComponent", raw = contract.raw, detail = detail,
+            return TaskFlowActionResult.success(refreshAfterAction = true, progressChanged = false)
+                .copy(submissionStarted = false, rpc = "queryGameComponent", raw = contract.raw, detail = detail)
+        }
+        if (reportsAccepted == 0) {
+            return TaskFlowActionResult.defer(
+                DeferredReason.NO_PROGRESS_COOLDOWN, "相同渠道的游戏动作今日已拒绝", detail = detail,
             ).copy(submissionStarted = false)
         }
-        val needsAccumulation = !businessConfirmed && contractProgressed && remainingContract
-        if (businessConfirmed) return TaskFlowActionResult.success(refreshAfterAction = true)
+        if (businessConfirmed == true) return TaskFlowActionResult.success(refreshAfterAction = true)
             .copy(submissionStarted = reportsAttempted > 0, rpc = "GameTask.reportDetailed",
                 detail = "$detail appId=${game.appId} reports=$reportsAccepted")
         return TaskFlowActionResult.defer(
             DeferredReason.STATE_CONFIRMATION,
-            message = if (needsAccumulation) "游戏进度已增加，刷新任务后继续"
-                else if (contractProgressed) "游戏组件动作已完成，回查所属任务及奖励"
-                else "本批动作已受理，本轮回查原业务状态",
+            message = if (contractProgressed) "游戏组件有进展，所属任务收益待确认"
+                else "本批动作已受理，所属任务收益待确认",
             rpc = "GameTask.reportDetailed", detail = "$detail appId=${game.appId} reports=$reportsAccepted",
             refreshAfterAction = true, progressChanged = contractProgressed,
         ).copy(submissionStarted = reportsAttempted > 0)

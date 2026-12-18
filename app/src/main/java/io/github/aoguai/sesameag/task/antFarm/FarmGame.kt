@@ -4,7 +4,7 @@ import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.task.TaskStatus
 import io.github.aoguai.sesameag.task.common.GameCenterPlayRpcCall
-import io.github.aoguai.sesameag.task.common.NonDurationGameTask
+import io.github.aoguai.sesameag.task.common.LeyuanGameTask
 import io.github.aoguai.sesameag.task.common.DeferredReason
 import io.github.aoguai.sesameag.task.common.TaskFlowActionResult
 import io.github.aoguai.sesameag.task.common.TaskFlowAdapter
@@ -13,7 +13,6 @@ import io.github.aoguai.sesameag.task.common.TaskFlowExecutionState
 import io.github.aoguai.sesameag.task.common.TaskFlowRunResult
 import io.github.aoguai.sesameag.task.TaskExecutionReport
 import io.github.aoguai.sesameag.util.TaskBlacklist
-import io.github.aoguai.sesameag.task.common.TaskFlowAction
 import io.github.aoguai.sesameag.hook.AccountSessionCoordinator
 import io.github.aoguai.sesameag.hook.AccountSessionIdentity
 import io.github.aoguai.sesameag.util.UserDataStoreManager
@@ -76,18 +75,38 @@ object FarmGame {
     /**
      * 外部入口：处理游戏改分逻辑
      */
-    suspend fun run(antFarm: AntFarm) {
+    suspend fun run(
+        antFarm: AntFarm,
+        allowSnackExchange: Boolean = false,
+        receiveOnly: Boolean = false,
+        sleepPreparation: Boolean = false,
+    ) {
+        if (antFarm.recordFarmGame?.value != true || ApplicationHookConstants.isOffline()) return
+        if (receiveOnly) {
+            handleGameTasks(
+                GameType.flyGame, allowSnackExchange, antFarm.farmTaskExecutionState,
+                receiveOnly = true, sleepPreparation = sleepPreparation,
+            )
+            if (!ApplicationHookConstants.isOffline()) {
+                handleGameTasks(
+                    GameType.hitGame, allowSnackExchange, antFarm.farmTaskExecutionState,
+                    receiveOnly = true, sleepPreparation = sleepPreparation,
+                )
+            }
+            return
+        }
         if (Status.hasFlagToday(StatusFlags.FLAG_FARM_GAME_FINISHED)) {
             Log.farm("今日庄园游戏改分已完成")
             return
         }
-
-        if (antFarm.recordFarmGame?.value != true || ApplicationHookConstants.isOffline()) return
         antFarm.syncAnimalStatus(antFarm.ownerFarmId)
-        playAllFarmGames()
+        playAllFarmGames(allowSnackExchange, antFarm.farmTaskExecutionState)
     }
 
-    suspend fun playAllFarmGames() {
+    suspend fun playAllFarmGames(
+        allowSnackExchange: Boolean,
+        executionState: TaskFlowExecutionState = TaskFlowExecutionState(),
+    ) {
         val results = listOf(
             GameType.flyGame,
             GameType.hitGame,
@@ -95,7 +114,7 @@ object FarmGame {
             GameType.jumpGame,
         ).map { gameType ->
             if (ApplicationHookConstants.isOffline()) return
-            recordFarmGame(gameType)
+            recordFarmGame(gameType, allowSnackExchange, executionState)
         }
         if (FarmGameCompletion.UNCONFIRMED in results) {
             Log.error(TAG, "庄园游戏本轮未形成完整确认状态，保留下一轮重试")
@@ -109,7 +128,11 @@ object FarmGame {
         Log.farm("今日庄园游戏改分已完成")
     }
 
-    private suspend fun recordFarmGame(gameType: GameType): FarmGameCompletion {
+    private suspend fun recordFarmGame(
+        gameType: GameType,
+        allowSnackExchange: Boolean,
+        executionState: TaskFlowExecutionState,
+    ): FarmGameCompletion {
         try {
             if (gameType == GameType.starGame || gameType == GameType.jumpGame) {
                 return recordLevelAwardGameOnce(gameType)
@@ -135,7 +158,9 @@ object FarmGame {
                 if (remainingCount > 0) {
                     if (ApplicationHookConstants.isOffline()) return FarmGameCompletion.UNCONFIRMED
                     // 飞行赛的请求分数为4500..7450，按score / 50发放饲料。
-                    if (gameType == GameType.flyGame && AntFarm.instance?.prepareFarmAwardCapacity(149) != true) {
+                    if (gameType == GameType.flyGame && AntFarm.instance?.prepareFarmAwardCapacity(
+                            149, allowSnackExchange,
+                        ) != true) {
                         Log.farm("飞行赛待办：不足149g单局空间，其他小游戏继续执行")
                         return FarmGameCompletion.BUSINESS_LIMIT
                     }
@@ -161,7 +186,7 @@ object FarmGame {
                     return if (taskHandling == GameTaskHandlingResult.UNCONFIRMED) FarmGameCompletion.UNCONFIRMED
                         else FarmGameCompletion.CONFIRMED_TERMINAL
                 }
-                taskHandling = handleGameTasks(gameType)
+                taskHandling = handleGameTasks(gameType, allowSnackExchange, executionState)
                 if (ApplicationHookConstants.isOffline()) return FarmGameCompletion.UNCONFIRMED
                 val afterTasks = queryFarmGameSnapshot(gameType) ?: return FarmGameCompletion.UNCONFIRMED
                 if ((afterTasks.remainingGameCount ?: -1) > 0) continue
@@ -275,7 +300,13 @@ object FarmGame {
         return award.toString()
     }
 
-    private suspend fun handleGameTasks(gameType: GameType): GameTaskHandlingResult {
+    private suspend fun handleGameTasks(
+        gameType: GameType,
+        allowSnackExchange: Boolean,
+        executionState: TaskFlowExecutionState,
+        receiveOnly: Boolean = false,
+        sleepPreparation: Boolean = false,
+    ): GameTaskHandlingResult {
         if (gameType != GameType.flyGame && gameType != GameType.hitGame) {
             return GameTaskHandlingResult.NO_PENDING_TASK
         }
@@ -304,14 +335,27 @@ object FarmGame {
                 item.id.isBlank() -> TaskFlowPhase.UNKNOWN
                 item.status == "FINISHED" -> TaskFlowPhase.REWARD_READY
                 item.status == "RECEIVED" -> TaskFlowPhase.TERMINAL
+                receiveOnly && item.status == "TODO" -> TaskFlowPhase.BUSINESS_ACTION
                 item.status == "TODO" && item.type.isNotBlank() -> TaskFlowPhase.READY_TO_COMPLETE
                 else -> TaskFlowPhase.UNKNOWN
             }
+            override fun hasProgress(previous: TaskFlowItem, current: TaskFlowItem): Boolean {
+                if (previous.status != "FINISHED") {
+                    return previous.current != null && current.current != null && current.current > previous.current
+                }
+                val before = previous.raw?.optInt("alreadyReceiveStageAwardCount", -1) ?: -1
+                return before >= 0 && (current.raw?.optInt("alreadyReceiveStageAwardCount", -1) ?: -1) > before
+            }
+
+            override fun shouldSkip(item: TaskFlowItem) = receiveOnly && item.status == "TODO"
+
+            override fun isUnresolvedWhenSkipped(item: TaskFlowItem, autoBlacklist: Set<String>) = receiveOnly && item.status == "TODO"
+
             override fun complete(item: TaskFlowItem): TaskFlowActionResult {
                 val response = JSONObject(AntFarmRpcCall.finishTask(
                     item.type, "ANTFARM_GAME_TIMES_TASK", "${item.type}_${System.currentTimeMillis()}",
                 ))
-                if (ResChecker.checkRes(TAG, response)) return TaskFlowActionResult.success()
+                if (ResChecker.checkRes(TAG, response)) return TaskFlowActionResult.success(progressChanged = false)
                 return TaskFlowActionResult.failure(
                     AntFarm.instance?.classifyFarmRpcFailure(response) ?: TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
                     code = response.optString("resultCode"), message = response.optString("memo"),
@@ -322,19 +366,21 @@ object FarmGame {
                 val task = item.raw!!
                 val awardType = task.optString("awardType")
                 if (awardType == "ALLPURPOSE" &&
-                    AntFarm.instance?.prepareFarmAwardCapacity(task.optInt("awardCount")) != true
+                    AntFarm.instance?.prepareFarmAwardCapacity(
+                        task.optInt("awardCount"), allowSnackExchange, sleepPreparation,
+                    ) != true
                 ) return TaskFlowActionResult.defer(DeferredReason.CAPACITY_LIMIT, message = "饲料容量不足")
                 val response = JSONObject(AntFarmRpcCall.receiveFarmTaskAward(item.id, awardType))
-                if (ResChecker.checkRes(TAG, response)) return TaskFlowActionResult.success()
+                if (ResChecker.checkRes(TAG, response)) return TaskFlowActionResult.success(progressChanged = false)
                 return TaskFlowActionResult.failure(
                     AntFarm.instance?.classifyFarmRpcFailure(response) ?: TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
                     code = response.optString("resultCode"), message = response.optString("memo"),
                     raw = response.toString(), rpc = "receiveFarmTaskAward", continueCurrentRoundOnFailure = true,
-                ).copy(refreshAfterAction = true)
+                )
             }
             override fun logInfo(message: String) = Log.farm(message)
             override fun logError(message: String) = Log.error(TAG, message)
-        }, roundSleepMs = 255L).run()
+        }, roundSleepMs = 255L, executionState = executionState).run()
         return when {
             !result.completed -> GameTaskHandlingResult.UNCONFIRMED
             result.progressChanged -> GameTaskHandlingResult.CONFIRMED_PROGRESS
@@ -571,7 +617,7 @@ object FarmGame {
     private fun farmGameCenterDecision(
         candidate: GameCenterPlayRpcCall.DeliveryBenefitCandidate,
     ): GameCenterPlayRpcCall.TaskActionDecision =
-        GameCenterPlayRpcCall.resolveTaskAction(candidate.rawBenefit, candidate.rawGame)
+        GameCenterPlayRpcCall.resolveTaskAction(candidate.rawBenefit, candidate.rawGame, leyuan = true)
 
     private suspend fun advanceFarmGameCenterCandidate(
         candidates: List<GameCenterPlayRpcCall.DeliveryBenefitCandidate>,
@@ -598,7 +644,7 @@ object FarmGame {
         val result = try {
             when (decision.action) {
                 GameCenterPlayRpcCall.TaskAction.LEGACY_EXTERNAL_REPORT -> {
-                    NonDurationGameTask.advance(
+                    LeyuanGameTask.advance(
                         requireNotNull(decision.mappedTask), candidate.rawBenefit, candidate.rawGame,
                         channel = GameTask.Farm_ddply.channel,
                         detail = "taskId=${candidate.taskId} sceneCode=ANTFARM", logger = Log::farm,
@@ -647,6 +693,7 @@ object FarmGame {
                 GameCenterPlayRpcCall.TaskAction.DIRECT_FINISH,
                 GameCenterPlayRpcCall.TaskAction.CLICK_THEN_DURATION,
                 GameCenterPlayRpcCall.TaskAction.OWNER_BUSINESS,
+                GameCenterPlayRpcCall.TaskAction.EXTERNAL_BROWSE,
                 GameCenterPlayRpcCall.TaskAction.DEFERRED -> TaskFlowActionResult.defer(DeferredReason.PREREQUISITE_PENDING, decision.reason)
             }
         } catch (e: Exception) {

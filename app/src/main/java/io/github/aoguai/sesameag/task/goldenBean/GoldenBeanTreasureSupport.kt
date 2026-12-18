@@ -18,7 +18,7 @@ import io.github.aoguai.sesameag.task.exchange.ExchangeSafety
 import io.github.aoguai.sesameag.util.maps.UserMap
 import io.github.aoguai.sesameag.task.common.DeferredReason
 import io.github.aoguai.sesameag.task.common.GameCenterPlayRpcCall
-import io.github.aoguai.sesameag.task.common.NonDurationGameTask
+import io.github.aoguai.sesameag.task.common.LeyuanGameTask
 import io.github.aoguai.sesameag.task.common.TaskFlowActionResult
 import io.github.aoguai.sesameag.task.common.TaskFlowItem
 import io.github.aoguai.sesameag.task.common.TaskRpcFailureType
@@ -66,9 +66,7 @@ internal object GoldenBeanTreasureSupport {
         }
 
     internal fun isSuccess(response: JSONObject): Boolean {
-        if (response.optBoolean("success", false)) {
-            return true
-        }
+        if (!response.isNull("success")) return response.optBoolean("success")
         return response.optString("resultCode") in setOf("100", "SUCCESS") ||
             response.optString("code") == "100000000"
     }
@@ -842,7 +840,7 @@ internal object GoldenBeanTreasureSupport {
             val gameTask = requireNotNull(resolveGoldenBeanGameTask(candidate))
             var refreshed: GoldenBeanGameState? = null
             val result = try {
-                NonDurationGameTask.advance(
+                LeyuanGameTask.advance(
                     gameTask, candidate.rawBenefit, candidate.rawGame,
                     channel = GOLDEN_BEAN_GAME_CHANNEL, detail = "taskId=${candidate.taskId}",
                     logger = Log::goldenBean,
@@ -944,7 +942,7 @@ internal object GoldenBeanTreasureSupport {
         }
 
     private fun resolveGoldenBeanGameTask(candidate: GameCenterPlayRpcCall.DeliveryBenefitCandidate): GameTask? =
-        GameCenterPlayRpcCall.resolveTaskAction(candidate.rawBenefit, candidate.rawGame).mappedTask
+        GameCenterPlayRpcCall.resolveTaskAction(candidate.rawBenefit, candidate.rawGame, leyuan = true).mappedTask
 
     internal fun runMiner(): Boolean {
         val indexResponse = parseResponse(GoldenBeanRpcCall.minerIndex())
@@ -953,7 +951,7 @@ internal object GoldenBeanTreasureSupport {
             return false
         }
 
-        if (!indexResponse.has("enabled")) {
+        if (indexResponse.isNull("enabled")) {
             Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金猫矿工首页缺少enabled raw=$indexResponse")
             return false
         }
@@ -970,7 +968,7 @@ internal object GoldenBeanTreasureSupport {
             Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金猫矿工首页缺少taskProgress raw=$indexResponse")
             return false
         }
-        if (!taskProgress.has("canGrab") || !taskProgress.has("remainingTimes")) {
+        if (taskProgress.isNull("canGrab") || taskProgress.optInt("remainingTimes", -1) < 0) {
             Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金猫矿工首页缺少可抓取状态 raw=$indexResponse")
             return false
         }
@@ -1010,27 +1008,15 @@ internal object GoldenBeanTreasureSupport {
                 return false
             }
 
-            val syncResponse = parseResponse(GoldenBeanRpcCall.sync(
-                    listOf("JAR_INFO"),
-                    sourceOverride = GoldenBeanRpcCall.MINER_SOURCE,
-                ))
-            if (syncResponse == null || !isSuccess(syncResponse)) {
-                Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金猫矿工抓取后金豆罐回查失败 raw=${syncResponse ?: "EMPTY"}")
-                return false
-            }
             if (grabResponse.optBoolean("needAd", false)) {
                 Log.goldenBean("金猫矿工[服务端要求广告，保留待人工处理]")
                 return false
-            }
-
-            if (expectedResult == "BEAN") {
-                candidateIndex++
             }
             val updatedProgress = grabResponse.optJSONObject("taskProgress") ?: run {
                 Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金猫矿工抓取响应缺少taskProgress raw=$grabResponse")
                 return false
             }
-            if (!updatedProgress.has("canGrab") || !updatedProgress.has("remainingTimes")) {
+            if (updatedProgress.isNull("canGrab") || updatedProgress.optInt("remainingTimes", -1) < 0) {
                 Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金猫矿工抓取响应缺少可抓取状态 raw=$grabResponse")
                 return false
             }
@@ -1042,6 +1028,15 @@ internal object GoldenBeanTreasureSupport {
                 )
                 return false
             }
+            val syncResponse = parseResponse(GoldenBeanRpcCall.sync(
+                listOf("JAR_INFO"),
+                sourceOverride = GoldenBeanRpcCall.MINER_SOURCE,
+            ))
+            if (syncResponse == null || !isSuccess(syncResponse)) {
+                Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金猫矿工抓取后金豆罐回查失败 raw=${syncResponse ?: "EMPTY"}")
+                return false
+            }
+            if (expectedResult == "BEAN") candidateIndex++
             remainingTimes = updatedRemainingTimes
             canGrab = updatedProgress.optBoolean("canGrab", false)
         }
@@ -1053,8 +1048,8 @@ internal object GoldenBeanTreasureSupport {
         }
         val finalProgress = finalResponse.optJSONObject("minerInfo")?.optJSONObject("taskProgress")
         if (finalProgress == null ||
-            !finalProgress.has("canGrab") ||
-            !finalProgress.has("remainingTimes")
+            finalProgress.isNull("canGrab") ||
+            finalProgress.optInt("remainingTimes", -1) < 0
         ) {
             Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金猫矿工最终回查缺少可抓取状态 raw=$finalResponse")
             return false
@@ -1096,7 +1091,7 @@ internal object GoldenBeanTreasureSupport {
         response: JSONObject,
         action: String,
     ): TaskFlowActionResult {
-        if (isSuccess(response)) {
+        if (response.opt("success") != false && isSuccess(response)) {
             return TaskFlowActionResult.success(
                 refreshAfterAction = true,
                 progressChanged = false,

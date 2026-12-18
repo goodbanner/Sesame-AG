@@ -20,6 +20,7 @@ enum class TaskRpcFailureType {
     UNSUPPORTED_NO_CLOSURE,
     NON_RETRYABLE_INVALID,
     RETRYABLE_RPC,
+    /** 原因未分类仍是失败，禁止转成待确认、补查或续接。 */
     UNKNOWN_NEEDS_REVIEW,
 }
 
@@ -46,7 +47,7 @@ enum class TaskFlowAction(
 enum class DeferredReason {
     TIME_WINDOW,
     CAPACITY_LIMIT,
-    /** 仅用于已受理动作的本轮回查；未达进度按失败收尾，不跨轮保存。 */
+    /** 仅保留既有成功路径的业务刷新；禁止新增或扩大请求回查，失败不得进入，即使只在本轮。 */
     STATE_CONFIRMATION,
     PREREQUISITE_PENDING,
     CHILD_TASK_PENDING,
@@ -231,12 +232,13 @@ interface TaskFlowAdapter {
 
     /** 身份比较不包含阶段和进度；有多条业务实例的适配器补充服务端实例标识。 */
     fun isSameTask(previous: TaskFlowItem, current: TaskFlowItem): Boolean =
-        previous.id.isNotBlank() && blacklistKey(previous, TaskFlowAction.COMPLETE) ==
-            blacklistKey(current, TaskFlowAction.COMPLETE)
+        previous.id.isNotBlank() &&
+            previous.raw?.optString("activityId").orEmpty() == current.raw?.optString("activityId").orEmpty() &&
+            previous.raw?.optString("periodId").orEmpty() == current.raw?.optString("periodId").orEmpty() &&
+            blacklistKey(previous, TaskFlowAction.COMPLETE) == blacklistKey(current, TaskFlowAction.COMPLETE)
 
     fun hasProgress(previous: TaskFlowItem, current: TaskFlowItem): Boolean =
-        (previous.current != null && current.current != null && current.current > previous.current) ||
-            (previous.progress.isNotBlank() && current.progress.isNotBlank() && current.progress != previous.progress)
+        previous.current != null && current.current != null && current.current > previous.current
 
     /** 由所属业务确认本轮提交的结果；列表缺项本身不是完成依据。 */
     fun isPendingActionResolved(
@@ -257,8 +259,13 @@ interface TaskFlowAdapter {
 
     fun shouldSkip(item: TaskFlowItem): Boolean = false
 
+    fun shouldSkipItem(item: TaskFlowItem, phase: TaskFlowPhase, autoBlacklist: Set<String>): Boolean {
+        if (phase != TaskFlowPhase.REWARD_READY && isBlacklisted(item, autoBlacklist)) return true
+        return shouldSkip(item)
+    }
+
     /** A conservatively skipped item that still needs service-side or manual progress blocks completion. */
-    fun isUnresolvedWhenSkipped(item: TaskFlowItem): Boolean = false
+    fun isUnresolvedWhenSkipped(item: TaskFlowItem, autoBlacklist: Set<String>): Boolean = false
 
     fun receive(item: TaskFlowItem): TaskFlowActionResult = unsupportedAction(item, TaskFlowAction.RECEIVE)
 
@@ -277,13 +284,20 @@ interface TaskFlowAdapter {
         return "${action.logName}:${item.id}:$progressKey:$typeKey"
     }
 
-    fun isBlacklisted(item: TaskFlowItem): Boolean = item.blacklistKeys.any { TaskBlacklist.isTaskInBlacklist(moduleName, it) }
+    fun isBlacklisted(item: TaskFlowItem, autoBlacklist: Set<String>? = null): Boolean =
+        item.blacklistKeys.any { TaskBlacklist.isTaskInBlacklist(moduleName, it, autoBlacklist) }
 
     fun blacklistKey(item: TaskFlowItem, action: TaskFlowAction): String {
         if (item.id.isBlank()) return ""
         val instance = item.raw?.optString("recordId").orEmpty()
         val reward = if (action == TaskFlowAction.RECEIVE) item.raw?.optString("assetId").orEmpty() else ""
-        return org.json.JSONArray(listOf(stateScope, item.sceneCode, item.type, item.id, instance, action == TaskFlowAction.RECEIVE, reward)).toString()
+        val key = org.json.JSONArray(listOf(
+            stateScope, item.sceneCode, item.type, item.id, instance, action.name, reward,
+            item.raw?.optString("activityId").orEmpty(), item.raw?.optString("periodId").orEmpty(),
+        )).toString()
+        return if (action == TaskFlowAction.RECEIVE && item.current != null && (item.limit ?: 0) > 1) {
+            "$key:${item.current}"
+        } else key
     }
 
     fun afterSuccess(
@@ -308,7 +322,7 @@ interface TaskFlowAdapter {
     fun onAllTasksDone(snapshot: TaskFlowSnapshot) = Unit
 
     fun onQueryFailed(response: JSONObject) {
-        logError("$flowName[任务查询失败] raw=$response")
+        logError("$flowName[任务查询失败] code=${RpcOfflineRisk.extractCode(response)}")
     }
 
     fun onUnknownPhase(
@@ -344,11 +358,11 @@ class TaskFlowEngine(
         const val ROUND_SLEEP_JITTER_MS = 1275L
     }
 
-    fun run(): TaskFlowRunResult {
+    fun run(initialResponse: JSONObject? = null): TaskFlowRunResult {
         val session = AccountSessionCoordinator.currentSession()
         val identity = session?.let { AccountSessionIdentity(it.userId, it.sessionEpoch) }
         try {
-            return runFlow(identity, TimeUtil.getDateStr())
+            return runFlow(identity, TimeUtil.getDateStr(), initialResponse)
         } catch (e: CancellationException) {
             throw e
         } catch (e: InterruptedException) {
@@ -360,25 +374,52 @@ class TaskFlowEngine(
         }
     }
 
-    private fun runFlow(identity: AccountSessionIdentity?, day: String): TaskFlowRunResult {
+    private fun runFlow(
+        identity: AccountSessionIdentity?,
+        day: String,
+        initialResponse: JSONObject?,
+    ): TaskFlowRunResult {
         val executed = executionState.executedActionKeys
+        val capacityLimited = mutableSetOf<String>()
         val pending = mutableMapOf<String, Triple<TaskFlowItem, TaskFlowAction, TaskFlowActionResult>>()
         val failures = mutableSetOf<String>()
-        val loggedSkips = mutableSetOf<String>()
+        val skippedToday = mutableSetOf<String>()
+        val autoBlacklist = mutableSetOf<String>()
         var rounds = 0
         var progressed = false
         var actionAttempted = false
+        var submitted = 0
+        var notSubmitted = 0
+        var submissionUnknown = 0
+        var progressCount = 0
+        var rewardCount = 0
         var stopActions = false
 
-        fun fail(item: TaskFlowItem, action: TaskFlowAction, result: TaskFlowActionResult) {
+        fun recordUnresolved(
+            key: String,
+            item: TaskFlowItem,
+            action: TaskFlowAction,
+            result: TaskFlowActionResult,
+            confirmedUnchanged: Boolean? = null,
+        ) {
             TaskExecutionReport.current()?.ensureCurrent()
-            val key = adapter.blacklistKey(item, action)
-            if (!failures.add(key.ifBlank { actionSnapshotKey(item, action) })) return
+            val failedAction = adapter.blacklistKey(item, action)
+            val failureKey = if (confirmedUnchanged == false && failedAction.isNotBlank()) failedAction else key
+            if (!failures.add(failureKey)) return
             val type = result.failureType ?: TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW
-            val decision = decideFailure(type)
-            if (decision != TaskFlowDecision.MARK_HANDLED && identity != null && key.isNotBlank()) {
-                AccountSessionCoordinator.withCurrentSession(identity) {
-                    TaskBlacklist.addToBlacklist(adapter.moduleName, key, item.title)
+            val decision = when {
+                result.stopCurrentRound || confirmedUnchanged == false -> TaskFlowDecision.STOP_TODAY_OR_CURRENT_CHAIN
+                confirmedUnchanged == true -> TaskFlowDecision.BLACKLIST
+                type == TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW && result.code.isBlank() &&
+                    result.submissionStarted != true -> TaskFlowDecision.STOP_TODAY_OR_CURRENT_CHAIN
+                type == TaskRpcFailureType.BUSINESS_LIMIT && result.submissionStarted == false ->
+                    TaskFlowDecision.STOP_TODAY_OR_CURRENT_CHAIN
+                else -> decideFailure(type)
+            }
+            if (decision == TaskFlowDecision.BLACKLIST && identity != null && TimeUtil.getDateStr() == day) {
+                if (item.id.isNotBlank() && failedAction.isNotBlank()) AccountSessionCoordinator.withCurrentSession(identity) {
+                    autoBlacklist.add(failedAction)
+                    TaskBlacklist.addToBlacklist(adapter.moduleName, failedAction, item.title)
                 }
             }
             logFailure(item, action, result, type, decision)
@@ -386,13 +427,16 @@ class TaskFlowEngine(
         }
 
         fun finish(
+            completed: Boolean = false,
             interrupted: Boolean = false,
             queryFailed: Boolean = false,
             waiting: Map<String, Long> = emptyMap(),
+            unresolved: Int = 0,
         ): TaskFlowRunResult {
             if (queryFailed && !interrupted) {
-                for ((item, action, submitted) in pending.values) {
-                    fail(item, action, submitted.copy(
+                for ((key, submission) in pending) {
+                    val (item, action, submitted) = submission
+                    recordUnresolved(key, item, action, submitted.copy(
                         success = false, failureType = TaskRpcFailureType.RETRYABLE_RPC,
                         message = "提交后业务回查失败；${submitted.message}",
                         progressChanged = false, deferredReason = null, deferredUntil = null,
@@ -403,7 +447,7 @@ class TaskFlowEngine(
             }
             val counts = waiting.keys.mapNotNull { executionState.deferredActionReasons[it] }.groupingBy { it }.eachCount()
             val result = TaskFlowRunResult(
-                completed = failures.isEmpty() && !stopActions && !interrupted && !queryFailed && waiting.isEmpty(),
+                completed = completed && failures.isEmpty() && !stopActions && !interrupted && !queryFailed && waiting.isEmpty(),
                 progressed = progressed,
                 stopped = stopActions || interrupted || queryFailed,
                 rounds = rounds,
@@ -414,7 +458,10 @@ class TaskFlowEngine(
                 failureCount = if (queryFailed) maxOf(1, failures.size) else failures.size,
                 deferredUntil = waiting.values.minOrNull(),
             )
-            logFinalSummary(result)
+            val actions = if (submitted + notSubmitted + submissionUnknown == 0) "" else
+                "[已提交:$submitted][未提交:$notSubmitted][提交未知:$submissionUnknown]" +
+                    "[进展确认:$progressCount][领奖状态确认:$rewardCount]"
+            logFinalSummary(result, unresolved, skippedToday.size, actions)
             TaskExecutionReport.current()?.recordFlow(executionState, adapter.moduleName, adapter.flowName, result)
             return result
         }
@@ -430,12 +477,12 @@ class TaskFlowEngine(
             ) return finish(interrupted = true)
             if (pending.isEmpty() && rounds == 0 && adapter.isFlowHandledToday()) {
                 adapter.onFlowHandledToday()
-                return finish()
+                return finish(completed = true)
             }
 
             rounds++
             val response = try {
-                adapter.query()
+                if (rounds == 1 && initialResponse != null) initialResponse else adapter.query()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: InterruptedException) {
@@ -447,7 +494,7 @@ class TaskFlowEngine(
                 return finish(queryFailed = true)
             }
             TaskExecutionReport.current()?.ensureCurrent()
-            if (identity != null &&
+            if (TimeUtil.getDateStr() != day || identity != null &&
                 AccountSessionCoordinator.checkCurrentSession(identity.userId, identity.sessionEpoch) !is AccountSessionCheck.Current
             ) return finish(interrupted = true)
             RpcOfflineRisk.enterOfflineIfNeeded(adapter.flowName, response)
@@ -460,29 +507,39 @@ class TaskFlowEngine(
             }
 
             val items = adapter.extractItems(response)
-            for ((previous, action, result) in pending.values) {
-                val refreshed = items.firstOrNull { adapter.isSameTask(previous, it) }
-                val details = JSONObject().put("submissionStarted", result.submissionStarted ?: JSONObject.NULL)
-                    .put("rpc", result.rpc).put("code", result.code).put("raw", result.raw)
-                    .put("detail", result.detail).put("message", result.message)
+            val queryComplete = adapter.isQueryComplete(response)
+            var confirmed = 0
+            for ((key, submission) in pending) {
+                val (previous, action, result) = submission
+                val asset = if (action == TaskFlowAction.RECEIVE) previous.raw?.optString("assetId").orEmpty() else ""
+                val matches = items.filter { current ->
+                    if (!adapter.isSameTask(previous, current)) return@filter false
+                    val currentAsset = current.raw?.optString("assetId").orEmpty()
+                    asset.isBlank() || asset == currentAsset
+                }.distinctBy { actionSnapshotKey(it, action) }
+                val refreshed = matches.singleOrNull()
                 val resolved = try {
+                    val details = JSONObject().put("submissionStarted", result.submissionStarted ?: JSONObject.NULL)
+                        .put("rpc", result.rpc).put("code", result.code).put("raw", result.raw)
+                        .put("detail", result.detail).put("message", result.message)
                     adapter.isPendingActionResolved(previous, action, response, items, details)
                 } catch (t: Throwable) {
                     if (t is CancellationException || t is InterruptedException) throw t
                     if (ApplicationHookConstants.isOffline()) return finish(interrupted = true)
-                    fail(previous, action, result.copy(
-                        success = false, failureType = TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
+                    recordUnresolved(key, previous, action, result.copy(
+                        success = false,
+                        failureType = if (t is java.io.IOException) TaskRpcFailureType.RETRYABLE_RPC
+                            else TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
                         message = "提交后的业务查询异常：${t.message}", progressChanged = false,
                         deferredReason = null, deferredUntil = null, refreshAfterAction = false,
-                    ))
+                    ), confirmedUnchanged = false)
                     continue
                 }
                 val phase = refreshed?.let(adapter::mapPhase)
                 val phaseConfirmed = when (action) {
                     TaskFlowAction.RECEIVE -> phase == TaskFlowPhase.TERMINAL
                     TaskFlowAction.COMPLETE, TaskFlowAction.SEND -> phase == TaskFlowPhase.REWARD_READY ||
-                        phase == TaskFlowPhase.TERMINAL ||
-                        phase == TaskFlowPhase.BUSINESS_ACTION && adapter.mapPhase(previous) != TaskFlowPhase.BUSINESS_ACTION
+                        phase == TaskFlowPhase.TERMINAL
                     TaskFlowAction.SIGNUP -> phase == TaskFlowPhase.SIGNUP_COMPLETE || phase == TaskFlowPhase.READY_TO_COMPLETE ||
                         phase == TaskFlowPhase.REWARD_READY || phase == TaskFlowPhase.TERMINAL ||
                         phase == TaskFlowPhase.BUSINESS_ACTION && adapter.mapPhase(previous) != TaskFlowPhase.BUSINESS_ACTION
@@ -490,46 +547,70 @@ class TaskFlowEngine(
                 val progressConfirmed = refreshed != null && adapter.hasProgress(previous, refreshed)
                 // 必须以本次查询的业务进度为准，不能用提交时的标记撤销去重后反复提交。
                 if (resolved ?: (phaseConfirmed || progressConfirmed)) {
+                    adapter.afterSuccess(previous, action, result.copy(
+                        success = true, progressChanged = true, deferredReason = null,
+                    ))
                     progressed = true
-                    adapter.logInfo("${adapter.flowName}[回查确认${action.logName}进展：${previous.title}]")
+                    if (action == TaskFlowAction.RECEIVE) rewardCount++ else progressCount++
+                    confirmed++
                 } else {
-                    fail(previous, action, result.copy(
-                        success = false, failureType = TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
-                        message = "本轮回查未达到业务进度；${result.message}",
+                    val unchanged = queryComplete && refreshed != null && previous.id.isNotBlank() &&
+                        phase != TaskFlowPhase.UNKNOWN && !result.progressChanged && actionSnapshotKey(refreshed, action) == key
+                    val message = when {
+                        matches.size > 1 -> "原任务存在多条不同进度"
+                        refreshed == null -> "未查到原任务"
+                        phase == TaskFlowPhase.UNKNOWN -> "原任务状态不明"
+                        !queryComplete -> "业务列表不完整"
+                        unchanged -> "原任务进度未变化"
+                        else -> "未确认原任务收益"
+                    }
+                    recordUnresolved(key, previous, action, result.copy(
+                        success = false,
+                        failureType = if (unchanged) TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW else TaskRpcFailureType.RETRYABLE_RPC,
+                        continueCurrentRoundOnFailure = true,
+                        message = if (result.message.isBlank()) message else "$message；${result.message}",
                         progressChanged = false, deferredReason = null, deferredUntil = null,
                         refreshAfterAction = false,
-                    ))
+                    ), confirmedUnchanged = unchanged)
                 }
             }
+            if (confirmed > 0) adapter.logInfo("${adapter.flowName}[本批回查确认进展:$confirmed/${pending.size}]")
             pending.clear()
-            val autoBlacklist = TaskBlacklist.getBlacklist(adapter.moduleName)
+            autoBlacklist.addAll(TaskBlacklist.getBlacklist(adapter.moduleName))
 
             var refresh = false
             val waiting = linkedMapOf<String, Long>()
             val roundActions = mutableListOf<TaskFlowRoundAction>()
-            for ((_, item, action) in buildActionCandidates(items)) {
+            for ((_, item, action) in buildActionCandidates(items, autoBlacklist)) {
                 if (ApplicationHookConstants.isOffline()) return finish(interrupted = true)
                 val key = actionSnapshotKey(item, action)
-                val blacklistKey = adapter.blacklistKey(item, action)
-                val waitKey = "${action.name}:${blacklistKey.ifBlank { item.title }}"
-                if (blacklistKey.ifBlank { key } in failures || blacklistKey in autoBlacklist) {
-                    executionState.deferredActionKeys.remove(waitKey)
-                    executionState.deferredActionReasons.remove(waitKey)
-                    if (loggedSkips.add(blacklistKey.ifBlank { key })) {
-                        adapter.logInfo("${adapter.flowName}[当日黑名单跳过${action.logName}：${item.title}] taskId=${item.id}")
-                    }
+                val businessKey = adapter.blacklistKey(item, action)
+                // 回查未明确前，同一业务动作不能因列表展示的进度不同而再次提交。
+                if (businessKey.isNotBlank() && pending.values.any { (previous, submittedAction, _) ->
+                        submittedAction == action && adapter.blacklistKey(previous, action) == businessKey
+                    }) continue
+                if (key in failures || businessKey in failures || key in autoBlacklist || businessKey in autoBlacklist) {
+                    executionState.deferredActionKeys.remove(key)
+                    executionState.deferredActionReasons.remove(key)
+                    if (key !in failures && businessKey !in failures) skippedToday.add(key)
                     continue
                 }
-                val until = executionState.deferredActionKeys[waitKey]
+                val until = executionState.deferredActionKeys[key]
                 if (until != null && until > System.currentTimeMillis()) {
-                    waiting[waitKey] = until
+                    waiting[key] = until
                     continue
                 }
-                if (key in executed || stopActions && action != TaskFlowAction.RECEIVE) continue
-                executionState.deferredActionKeys.remove(waitKey)
-                executionState.deferredActionReasons.remove(waitKey)
+                if (key in executed || key in capacityLimited || stopActions && action != TaskFlowAction.RECEIVE) continue
+                if (refresh && adapter.shouldSkip(item)) continue
+                executionState.deferredActionKeys.remove(key)
+                executionState.deferredActionReasons.remove(key)
 
                 val result = executeAction(item, action)
+                when (result.submissionStarted) {
+                    true -> submitted++
+                    false -> notSubmitted++
+                    null -> submissionUnknown++
+                }
                 TaskExecutionReport.current()?.ensureCurrent()
                 if (Thread.currentThread().isInterrupted) throw InterruptedException("任务流已中断")
                 if (identity != null &&
@@ -544,9 +625,9 @@ class TaskFlowEngine(
                 if (result.failureType == null && resumeAt != null && reason != null && resumeAt > System.currentTimeMillis() &&
                     reason in setOf(DeferredReason.TIME_WINDOW, DeferredReason.CHILD_TASK_PENDING)
                 ) {
-                    executionState.deferredActionKeys[waitKey] = resumeAt
-                    executionState.deferredActionReasons[waitKey] = reason
-                    waiting[waitKey] = resumeAt
+                    executionState.deferredActionKeys[key] = resumeAt
+                    executionState.deferredActionReasons[key] = reason
+                    waiting[key] = resumeAt
                     adapter.afterDeferred(item, action, result)
                     logDeferred(item, action, result, reason)
                     roundActions += TaskFlowRoundAction(deferredActionText(action, reason, result.refreshAfterAction), item.title)
@@ -554,11 +635,14 @@ class TaskFlowEngine(
                     continue
                 }
 
-                executed += key
+                // 容量不足时没有领取。当前扫描不重复检查，资源消耗后的下一次扫描仍可领取。
+                if (reason == DeferredReason.CAPACITY_LIMIT && result.failureType == null &&
+                    !result.success && result.submissionStarted != true
+                ) capacityLimited += key else executed += key
                 val terminal = result.failureType == TaskRpcFailureType.TERMINAL_DONE
-                val confirmation = result.failureType == null &&
-                    (reason == DeferredReason.STATE_CONFIRMATION ||
-                        result.success && !result.progressChanged && result.submissionStarted != false)
+                // 失败必须走失败分支；已发送、空回包或缺错误码均不是转待确认、回查或续接的依据。
+                val confirmation = result.failureType == null && result.submissionStarted != false &&
+                    (reason == DeferredReason.STATE_CONFIRMATION || reason == null && result.success && !result.progressChanged)
                 val skipped = result.failureType == null && !result.success && !terminal && !confirmation &&
                     reason != null && reason !in setOf(DeferredReason.TIME_WINDOW, DeferredReason.CHILD_TASK_PENDING) &&
                     result.submissionStarted != true
@@ -572,46 +656,45 @@ class TaskFlowEngine(
                         roundActions += TaskFlowRoundAction("终态成功", item.title)
                     }
                     confirmation -> {
-                        if (result.success) adapter.afterSuccess(item, action, result)
-                        // 成功提交后的确认仅限本轮，不调用延后钩子登记恢复任务。
                         pending[key] = Triple(item, action, result)
                         refresh = true
                         roundActions += TaskFlowRoundAction("${action.logName}本轮回查", item.title)
                         if (result.stopCurrentRound) stopActions = true
                     }
-                    skipped || result.success && !result.progressChanged && result.submissionStarted == false -> {
+                    skipped || result.failureType == null && result.success &&
+                        !result.progressChanged && result.submissionStarted == false -> {
+                        refresh = refresh || result.refreshAfterAction
                         roundActions += TaskFlowRoundAction("跳过${action.logName}", item.title)
                     }
-                    result.success -> {
-                        adapter.afterSuccess(item, action, result)
+                    result.success && result.failureType == null -> {
+                        if (result.submissionStarted != false) adapter.afterSuccess(item, action, result)
+                        if (result.progressChanged) {
+                            if (action == TaskFlowAction.RECEIVE) rewardCount++ else progressCount++
+                        }
                         progressed = progressed || result.progressChanged
                         refresh = true
                         roundActions += TaskFlowRoundAction(successActionText(action), item.title)
                         if (result.stopCurrentRound) stopActions = true
                     }
                     else -> {
-                        fail(item, action, result)
+                        recordUnresolved(key, item, action, result)
                         roundActions += TaskFlowRoundAction("${action.logName}失败", item.title)
-                        if (result.stopCurrentRound || !result.continueCurrentRoundOnFailure &&
-                            result.failureType in setOf(TaskRpcFailureType.BUSINESS_LIMIT, TaskRpcFailureType.RETRYABLE_RPC)
-                        ) {
-                            // 警告：失败当场结束该动作，不为它发起列表回查。
-                            stopActions = true
-                            break
-                        }
+                        // 单个动作失败不阻断其余任务；仅响应调用方明确的停止要求。
+                        if (result.stopCurrentRound) stopActions = true
                     }
                 }
-                if (result.stopCurrentRound && stopActions) break
             }
-            adapter.logInfo("${adapter.flowName}[轮次:$rounds][本轮动作:${describeRoundActions(roundActions)}]")
+            if (roundActions.isNotEmpty()) {
+                adapter.logInfo("${adapter.flowName}[轮次:$rounds][本轮动作:${describeRoundActions(roundActions)}]")
+            }
             if (refresh) continue
 
-            val queryComplete = adapter.isQueryComplete(response)
-            val snapshot = buildSnapshot(items)
+            val snapshot = buildSnapshot(items, autoBlacklist, failures, skippedToday)
             if (queryComplete && snapshot.isComplete && failures.isEmpty() && waiting.isEmpty() && !stopActions) {
                 adapter.onAllTasksDone(snapshot)
             }
-            return finish(queryFailed = !queryComplete, waiting = waiting)
+            return finish(completed = queryComplete && snapshot.isComplete,
+                queryFailed = !queryComplete, waiting = waiting, unresolved = snapshot.unresolvedTasks)
         }
     }
 
@@ -621,10 +704,12 @@ class TaskFlowEngine(
     ): String =
         listOf(
             adapter.moduleName,
-            adapter.flowName,
+            adapter.stateScope,
             action.logName,
             adapter.actionKey(item, action),
             adapter.blacklistKey(item, action).ifBlank { item.title },
+            item.raw?.optString("activityId").orEmpty(),
+            item.raw?.optString("periodId").orEmpty(),
             item.status,
             item.type,
             item.sceneCode,
@@ -634,22 +719,45 @@ class TaskFlowEngine(
             item.progress,
         ).joinToString("|")
 
-    private fun buildSnapshot(items: List<TaskFlowItem>): TaskFlowSnapshot {
+    private fun buildSnapshot(
+        items: List<TaskFlowItem>,
+        autoBlacklist: Set<String>,
+        failures: Set<String>,
+        skippedToday: MutableSet<String>,
+    ): TaskFlowSnapshot {
         var totalTasks = 0
         var completedTasks = 0
         var availableTasks = 0
         var unresolvedTasks = 0
         for (item in items) {
-            if (shouldSkipItem(item)) {
-                if (adapter.isUnresolvedWhenSkipped(item)) {
+            val phase = if (adapter.shouldSkipByTodayState(item)) null else adapter.mapPhase(item)
+            if (phase == null || adapter.shouldSkipItem(item, phase, autoBlacklist)) {
+                // 预筛掉的当日停止项没有进入动作循环，汇总时与本轮失败分开计数。
+                val stoppedPhase = if (item.blacklistKeys.any { it in autoBlacklist }) phase ?: adapter.mapPhase(item) else null
+                val action = stoppedPhase?.toAction()
+                if (action != null) {
+                    val key = actionSnapshotKey(item, action)
+                    val businessKey = adapter.blacklistKey(item, action)
+                    if (businessKey in autoBlacklist && businessKey !in failures && key !in failures) skippedToday.add(key)
+                }
+                if (adapter.isUnresolvedWhenSkipped(item, autoBlacklist) || stoppedPhase != null && stoppedPhase != TaskFlowPhase.TERMINAL) {
                     totalTasks++
                     unresolvedTasks++
                 }
                 continue
             }
 
-            val phase = adapter.mapPhase(item)
             totalTasks++
+            val action = phase.toAction()
+            if (action != null && autoBlacklist.isNotEmpty()) {
+                val key = actionSnapshotKey(item, action)
+                val businessKey = adapter.blacklistKey(item, action)
+                if (businessKey in autoBlacklist || key in autoBlacklist) {
+                    if (businessKey !in failures && key !in failures) skippedToday.add(key)
+                    unresolvedTasks++
+                    continue
+                }
+            }
             when (phase) {
                 TaskFlowPhase.TERMINAL -> completedTasks++
 
@@ -668,12 +776,15 @@ class TaskFlowEngine(
         return TaskFlowSnapshot(totalTasks, completedTasks, availableTasks, unresolvedTasks)
     }
 
-    private fun buildActionCandidates(items: List<TaskFlowItem>): List<TaskFlowActionCandidate> {
+    private fun buildActionCandidates(
+        items: List<TaskFlowItem>,
+        autoBlacklist: Set<String>,
+    ): List<TaskFlowActionCandidate> {
         val candidates = mutableListOf<TaskFlowActionCandidate>()
         for ((index, item) in items.withIndex()) {
-            if (shouldSkipItem(item)) continue
-
+            if (adapter.shouldSkipByTodayState(item)) continue
             val phase = adapter.mapPhase(item)
+            if (adapter.shouldSkipItem(item, phase, autoBlacklist)) continue
             val action = phase.toAction() ?: if (
                 (phase == TaskFlowPhase.BUSINESS_ACTION ||
                     (phase == TaskFlowPhase.UNKNOWN && item.status in setOf("TODO", "WAIT_COMPLETE"))) &&
@@ -682,11 +793,7 @@ class TaskFlowEngine(
                 TaskFlowAction.COMPLETE
             } else null
             if (action == null) {
-                if (phase == TaskFlowPhase.UNKNOWN) {
-                    adapter.onUnknownPhase(item, phase)
-                } else if (phase == TaskFlowPhase.BUSINESS_ACTION) {
-                    adapter.logInfo("${adapter.flowName}[无自动动作，本轮跳过：${item.title}]")
-                }
+                if (phase == TaskFlowPhase.UNKNOWN) adapter.onUnknownPhase(item, phase)
                 continue
             }
 
@@ -702,23 +809,12 @@ class TaskFlowEngine(
             }
     }
 
-    private fun shouldSkipItem(item: TaskFlowItem): Boolean {
-        if (adapter.shouldSkipByTodayState(item)) return true
-        if (shouldSkipBlacklisted(item)) return true
-        return adapter.shouldSkip(item)
-    }
-
-    private fun shouldSkipBlacklisted(item: TaskFlowItem): Boolean {
-        if (adapter.mapPhase(item) == TaskFlowPhase.REWARD_READY) return false
-        return adapter.isBlacklisted(item)
-    }
-
     private fun executeAction(
         item: TaskFlowItem,
         action: TaskFlowAction,
     ): TaskFlowActionResult {
         TaskExecutionReport.current()?.ensureCurrent()
-        val result =
+        val received =
             try {
                 when (action) {
                     TaskFlowAction.RECEIVE -> adapter.receive(item)
@@ -732,14 +828,19 @@ class TaskFlowEngine(
                 Thread.currentThread().interrupt()
                 throw e
             } catch (t: Throwable) {
+                // 调用异常就是本次失败，保留原错误；禁止改成 defer、补查状态或重排请求。
                 TaskExecutionReport.current()?.recordException()
                 TaskFlowActionResult.failure(
-                    failureType = TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
+                    failureType = if (t is java.io.IOException) TaskRpcFailureType.RETRYABLE_RPC
+                        else TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
                     message = t.message.orEmpty(),
                     rpc = "TaskFlowEngine.${action.logName}",
                     raw = t.toString(),
                 )
             }
+        val result = if (received.failureType == TaskRpcFailureType.UNSUPPORTED_NO_CLOSURE &&
+            received.code == "400000040"
+        ) received.copy(failureType = TaskRpcFailureType.NON_RETRYABLE_INVALID) else received
         return if (adapter.continueCurrentRoundOnRetryableFailure &&
             !result.stopCurrentRound &&
             result.failureType == TaskRpcFailureType.RETRYABLE_RPC &&
@@ -760,9 +861,6 @@ class TaskFlowEngine(
         }
 
     private fun describeRoundActions(actions: List<TaskFlowRoundAction>): String {
-        if (actions.isEmpty()) {
-            return "无可执行动作"
-        }
         val visibleLimit = 8
         val visibleActions =
             actions
@@ -779,13 +877,13 @@ class TaskFlowEngine(
         when (failureType) {
             TaskRpcFailureType.TERMINAL_DONE -> TaskFlowDecision.MARK_HANDLED
 
-            TaskRpcFailureType.BUSINESS_LIMIT -> TaskFlowDecision.STOP_TODAY_OR_CURRENT_CHAIN
-
-            TaskRpcFailureType.RETRYABLE_RPC,
+            TaskRpcFailureType.BUSINESS_LIMIT,
             TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
             TaskRpcFailureType.UNSUPPORTED_NO_CLOSURE,
             TaskRpcFailureType.NON_RETRYABLE_INVALID,
             -> TaskFlowDecision.BLACKLIST
+
+            TaskRpcFailureType.RETRYABLE_RPC -> TaskFlowDecision.STOP_TODAY_OR_CURRENT_CHAIN
         }
 
     private fun logDeferred(
@@ -815,6 +913,7 @@ class TaskFlowEngine(
                 append(result.rpc.ifBlank { action.logName })
                 append(" msg=")
                 append(result.message.ifBlank { deferredReasonLabel(deferredReason) })
+                result.submissionStarted?.let { append(" submitted=").append(it) }
                 result.deferredUntil?.let {
                     append(" deferredUntil=")
                     append(it)
@@ -822,10 +921,6 @@ class TaskFlowEngine(
                 if (result.detail.isNotBlank()) {
                     append(" ")
                     append(result.detail)
-                }
-                if (result.raw.isNotBlank()) {
-                    append(" raw=")
-                    append(result.raw)
                 }
             }
         adapter.logInfo(message)
@@ -865,7 +960,6 @@ class TaskFlowEngine(
                 append(result.message.ifBlank { "UNKNOWN" })
                 result.submissionStarted?.let { append(" submitted=").append(it) }
                 if (result.detail.isNotBlank()) append(" ").append(result.detail)
-                if (result.raw.isNotBlank()) append(" raw=").append(result.raw)
             }
 
         if (failureType == TaskRpcFailureType.TERMINAL_DONE) {
@@ -875,17 +969,21 @@ class TaskFlowEngine(
         }
     }
 
-    private fun logFinalSummary(result: TaskFlowRunResult) {
+    private fun logFinalSummary(result: TaskFlowRunResult, unresolved: Int, skippedToday: Int, actions: String) {
         val status = when {
             result.failureCount > 0 -> "本轮失败"
             result.interrupted -> "本轮中断"
             result.deferredUntil != null -> "等待到期"
+            DeferredReason.STATE_CONFIRMATION in result.deferredReasonCounts -> "本轮结束，仍有收益未确认"
             !result.actionAttempted && !result.progressed -> "无可执行动作"
+            !result.completed -> "本轮结束，仍有未完成任务"
             else -> "本轮完成"
         }
-        val summary = "${adapter.flowName}[$status][轮次:${result.rounds}][动作:${result.actionAttempted}]" +
+        val summary = "${adapter.flowName}[$status][轮次:${result.rounds}][尝试动作:${result.actionAttempted}]$actions" +
             "[有进展:${result.progressed}][明确延后:${describeDeferredReasonCounts(result.deferredReasonCounts)}]" +
-            "[当前任务失败:${result.failureCount}]"
+            "[当前任务失败:${result.failureCount}]" +
+            (if (unresolved > 0) "[待业务处理:$unresolved]" else "") +
+            (if (skippedToday > 0) "[当日已停止动作:$skippedToday]" else "")
         if (result.failureCount == 0) adapter.logInfo(summary) else adapter.logError(summary)
     }
 
